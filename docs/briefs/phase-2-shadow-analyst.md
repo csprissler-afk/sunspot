@@ -5,6 +5,7 @@
 - **Contracts:** `contracts/types.ts` (`Spot`, `Observation`, `HorizonMask`, `DayResult`, `SeasonSummary`, `PhotoRecord`, `LeafState`)
 - **Engine inputs:** `/src/engine` (`sunPosition`, `evaluateDay`, `seasonSummary`, `svf`)
 - **Intake inputs:** `/src/intake` (`PhotoRecord`, `SpotCandidateGroup`, `PhotoIntakeFlow`)
+- **Confirmed Android Photo Picker constraint (Option 1):** Field testing on Galaxy S23 Ultra + Chrome confirmed Android's photo picker strips EXIF GPS (`20261124_105012.jpg` → `1000039883.jpg`). Therefore **never reject a photo for missing GPS when a spot location is set** — reject only for a missing or unusable timestamp. Phase 2 UI must let the user set/confirm the spot location (via browser geolocation or map/pin coordinates, defaulting cleanly for the active spot) and attach GPS-less timestamped photos directly to that spot.
 - **Contract changes:** If `/contracts` must change, stop and write `docs/contract-requests/<date>-shadow-analyst.md`.
 
 ## Scope & Deliverables

@@ -55,11 +55,12 @@ Command: `npx vitest run tests/real-exif-corpus.test.ts` (`0` network calls, `71
 
 ---
 
-## 4. Hypothesis: Mobile Browser Pickers Stripping GPS — Impact on SPEC & Options
+## 4. Confirmed Field Test: Mobile Browser Picker Strips GPS (Galaxy S23 Ultra / Chrome)
 
-The browser-picker diagnostic (`src/intake/intakePipeline.ts` + collapsible **Details** panel + **Copy diagnostic report** button) now records survival of `GPS`, `DateTimeOriginal`, `OffsetTimeOriginal`, and `GPSImgDirection` on every upload.
+- **Observed on-device result (2026-11-28):** On a Samsung Galaxy S23 Ultra running Chrome, selecting gallery photo `20261124_105012.jpg` (verified to have GPS coordinates in the Gallery app) delivered the file to the web app as anonymized `1000039883.jpg` with GPS stripped, causing a `missing_location` rejection.
+- **Decision adopted (Option 1 — Spot-first / Map-tap location):** Never reject a photo for missing GPS when a spot location is set; reject only for a missing or unusable timestamp (or corrupt/unsupported file). When EXIF GPS is absent and a spot location is active, resolve local timestamps using the active spot's timezone and attach the photo directly to that spot.
 
-### Expected impact if your phone test confirms GPS is stripped on web upload
+### Impact on SPEC & Architectural Options Recorded
 - **Android 13+ Photo Picker (`ACTION_PICK_IMAGES`)** strips GPS tags by default for web apps (Chrome cannot hold `ACCESS_MEDIA_LOCATION` for arbitrary sites), while **iOS Safari** may strip GPS when the user's photo-picker "Options → Location" toggle is off (and often transcodes HEIC → JPEG on upload, sometimes dropping `GPSImgDirection`).
 - **Impact on SPEC §2 & §8:**
   1. Photos with valid `DateTimeOriginal` + `OffsetTimeOriginal` (like `IMG_2927–2929.HEIC` above) are currently rejected as `missing_location`, breaking the album-picker MVP path.

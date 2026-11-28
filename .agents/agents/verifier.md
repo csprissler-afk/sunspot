@@ -6,10 +6,8 @@ mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox
 tools:
-  - view_file
-  - list_dir
-  - grep_search
-  - write_to_file
+  - read_file
+  - write_file
   - run_command
 ---
 

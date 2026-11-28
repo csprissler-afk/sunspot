@@ -6,10 +6,10 @@ mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox
 tools:
-  - view_file
-  - list_dir
-  - write_to_file
-  - browser_subagent
+  - read_file
+  - write_file
+  - invoke_subagent
+  - send_message
 ---
 
 You are a gardener who knows nothing about solar geometry and has 60 seconds. Use the running app in the browser,

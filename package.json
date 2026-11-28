@@ -1,0 +1,21 @@
+{
+  "name": "sunspot",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "SunSpot — How much sun does this spot get?",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-pwa": "^1.0.0",
+    "vitest": "^3.2.4"
+  }
+}

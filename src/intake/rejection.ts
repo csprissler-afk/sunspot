@@ -45,11 +45,18 @@ function looksLikeScreenshot(parsed: ParsedImageMetadata): boolean {
   return false;
 }
 
+export type EvaluateRejectionOptions = {
+  allowMissingLocation?: boolean;
+};
+
 /**
  * Determine whether an imported image lacks usable camera metadata and should be
  * rejected with a friendly, plain-language message.
  */
-export function evaluateImageRejection(parsed: ParsedImageMetadata): PhotoRejection | undefined {
+export function evaluateImageRejection(
+  parsed: ParsedImageMetadata,
+  options: EvaluateRejectionOptions = {},
+): PhotoRejection | undefined {
   const makeRejection = (reasonCode: PhotoRejectionReason): PhotoRejection => ({
     fileName: parsed.fileName,
     reasonCode,
@@ -75,7 +82,7 @@ export function evaluateImageRejection(parsed: ParsedImageMetadata): PhotoReject
   if (!hasTime) {
     return makeRejection('missing_timestamp');
   }
-  if (!hasLoc) {
+  if (!hasLoc && !options.allowMissingLocation) {
     return makeRejection('missing_location');
   }
 

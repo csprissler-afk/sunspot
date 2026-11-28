@@ -389,3 +389,34 @@
   font-size: 0.9rem;
   color: #000000;
 }
+
+.intake-spot-bar {
+  margin: 0 0 1rem;
+  padding: 0.75rem 0.9rem;
+  background: #ffffff;
+  border: 2px solid var(--color-sky, #56b4e9);
+  border-radius: 10px;
+}
+
+.intake-spot-prompt,
+.intake-spot-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.intake-spot-copy {
+  margin: 0;
+  font-size: 0.95rem;
+  color: #000000;
+  flex: 1 1 220px;
+}
+
+.intake-spot-error {
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #000000;
+}

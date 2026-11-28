@@ -5,8 +5,11 @@ import {
   resolvePendingPhoto,
   summarizePickerSurvival,
 } from '../intakePipeline';
+import { readCurrentPositionOnce } from '../orientation';
 import { groupPhotosIntoCandidateSpots } from '../spotGrouper';
+import { lookupTimezoneFromGps } from '../timezone';
 import type {
+  ActiveSpotLocation,
   IntakePhotoItem,
   IntakeReportRow,
   PendingTimezoneConfirmation,
@@ -21,8 +24,13 @@ import { TimezoneConfirmPrompt } from './TimezoneConfirmPrompt';
 export type IntakeScreenStep = 'add' | 'camera' | 'confirm-tz' | 'review';
 
 export type PhotoIntakeFlowProps = {
+  initialSpot?: ActiveSpotLocation;
   onComplete?: (items: IntakePhotoItem[], groups: SpotCandidateGroup[]) => void;
 };
+
+function formatPhotoCount(count: number): string {
+  return count === 1 ? '1 photo' : `${count} photos`;
+}
 
 function SurvivalBadge({ survived, label }: { survived: boolean; label: string }) {
   return (
@@ -69,11 +77,15 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
  * 2. Camera viewfinder (with ghost overlay) OR plain time-zone confirmation
  * 3. Review grouped candidate spots, friendly rejections, and collapsible technical details
  */
-export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
+export function PhotoIntakeFlow({ initialSpot, onComplete }: PhotoIntakeFlowProps) {
   const [step, setStep] = useState<IntakeScreenStep>('add');
+  const [activeSpot, setActiveSpot] = useState<ActiveSpotLocation | undefined>(initialSpot);
+  const [isLocating, setIsLocating] = useState(false);
+  const [locationError, setLocationError] = useState<string | undefined>(undefined);
   const [items, setItems] = useState<IntakePhotoItem[]>([]);
   const [rejections, setRejections] = useState<PhotoRejection[]>([]);
   const [pendingQueue, setPendingQueue] = useState<PendingTimezoneConfirmation[]>([]);
+  const [skippedPendingCount, setSkippedPendingCount] = useState(0);
   const [reportRows, setReportRows] = useState<IntakeReportRow[]>([]);
   const [isBusy, setIsBusy] = useState(false);
   const [ghostItem, setGhostItem] = useState<IntakePhotoItem | undefined>(undefined);
@@ -103,12 +115,37 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
 
   const groups = groupPhotosIntoCandidateSpots(items.map((i) => i.record));
 
+  const handleUseMyLocation = async () => {
+    setIsLocating(true);
+    setLocationError(undefined);
+    try {
+      const pos = await readCurrentPositionOnce();
+      if (!pos) {
+        setLocationError(
+          "Couldn't read your location right now — allow location access or take a new photo here.",
+        );
+        return;
+      }
+      const tz = lookupTimezoneFromGps(pos.lat, pos.lon);
+      setActiveSpot({
+        lat: pos.lat,
+        lon: pos.lon,
+        tz,
+      });
+    } finally {
+      setIsLocating(false);
+    }
+  };
+
   const handleFilesSelected = async (files: File[]) => {
     setIsBusy(true);
     setCopyFeedback(undefined);
     setShowRawDiagnostic(false);
     try {
-      const batch = await processIntakeFiles(files, { createPreviewUrls: true });
+      const batch = await processIntakeFiles(files, {
+        createPreviewUrls: true,
+        activeSpot,
+      });
       setItems((prev) => [...prev, ...batch.accepted]);
       setRejections((prev) => [...prev, ...batch.rejected]);
       setReportRows((prev) => [...prev, ...batch.report]);
@@ -126,14 +163,20 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
 
   const handleCameraCapture = (captured: IntakePhotoItem) => {
     // Inherit spot coordinates if user took a matching shot for an existing spot and browser GPS was unavailable.
+    const fallbackCoords =
+      ghostCoords ?? (activeSpot ? { lat: activeSpot.lat, lon: activeSpot.lon } : undefined);
     const enriched: IntakePhotoItem =
-      captured.record.lat === undefined && ghostCoords
+      captured.record.lat === undefined && fallbackCoords
         ? {
             ...captured,
             record: {
               ...captured.record,
-              lat: ghostCoords.lat,
-              lon: ghostCoords.lon,
+              lat: fallbackCoords.lat,
+              lon: fallbackCoords.lon,
+              tz:
+                captured.record.tz ??
+                activeSpot?.tz ??
+                lookupTimezoneFromGps(fallbackCoords.lat, fallbackCoords.lon),
             },
           }
         : captured;
@@ -202,6 +245,7 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
   };
 
   const handlePendingSkip = () => {
+    setSkippedPendingCount((prev) => prev + 1);
     const rest = pendingQueue.slice(1);
     setPendingQueue(rest);
     if (rest.length === 0) {
@@ -213,11 +257,14 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
     setItems([]);
     setRejections([]);
     setPendingQueue([]);
+    setSkippedPendingCount(0);
     setReportRows([]);
     setGhostItem(undefined);
     setGhostCoords(undefined);
     setCopyFeedback(undefined);
     setShowRawDiagnostic(false);
+    setLocationError(undefined);
+    setActiveSpot(initialSpot);
     setStep('add');
   };
 
@@ -253,21 +300,30 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
   }
 
   if (step === 'review') {
+    const hasUsablePhotos = items.length > 0;
+    const checkedCount = items.length + rejections.length + skippedPendingCount;
+    const skippedSummary =
+      skippedPendingCount > 0 ? ` (${formatPhotoCount(skippedPendingCount)} skipped)` : '';
+
     return (
       <div className="intake-root">
         <section className="intake-card" aria-label="Photo review">
-          <h1 className="intake-heading">☀ Ready for your spot</h1>
+          <h1 className="intake-heading">
+            {hasUsablePhotos ? '☀ Ready for your spot' : '⚠ No usable photos yet'}
+          </h1>
           <p className="intake-subcopy">
-            {items.length > 0
-              ? `Checked ${items.length + rejections.length} photos on this device.`
-              : 'No usable photos were added yet.'}
+            {hasUsablePhotos
+              ? `Checked ${formatPhotoCount(checkedCount)} on this device${skippedSummary}.`
+              : skippedPendingCount > 0
+                ? `Checked ${formatPhotoCount(checkedCount)} on this device (${formatPhotoCount(skippedPendingCount)} skipped). Try picking an original photo with a date, or take a new photo right here.`
+                : 'Try picking an original photo with a date, or take a new photo right here.'}
           </p>
 
           <div className="intake-actions" style={{ marginBottom: '1rem' }}>
             <PhotoPicker
               onFilesSelected={(files) => void handleFilesSelected(files)}
               disabled={isBusy}
-              label="Add more photos"
+              label={hasUsablePhotos ? 'Add more photos' : 'Pick photos from your album'}
             />
             <button
               type="button"
@@ -432,6 +488,54 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
         <p className="intake-subcopy">
           Pick sunny or shady photos from your camera roll, or take a new photo right here.
         </p>
+
+        <div className="intake-spot-bar" aria-label="Spot location">
+          {activeSpot ? (
+            <div className="intake-spot-status">
+              <span className="intake-badge intake-badge-accent">
+                <span aria-hidden="true">📍</span>
+                <span>
+                  {activeSpot.label
+                    ? `Spot location set (${activeSpot.label})`
+                    : 'Spot location set'}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="intake-btn intake-btn-secondary"
+                disabled={isBusy}
+                onClick={() => {
+                  setActiveSpot(undefined);
+                  setLocationError(undefined);
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          ) : (
+            <div className="intake-spot-prompt">
+              <p className="intake-spot-copy">
+                Picking from your phone&apos;s album? Save where you&apos;re standing first in case
+                your album removes location.
+              </p>
+              <button
+                type="button"
+                className="intake-btn intake-btn-secondary"
+                disabled={isBusy || isLocating}
+                onClick={() => void handleUseMyLocation()}
+              >
+                <span aria-hidden="true">📍</span>
+                <span>{isLocating ? 'Finding location…' : 'Use my location'}</span>
+              </button>
+            </div>
+          )}
+          {locationError && (
+            <p className="intake-spot-error" role="status">
+              <span aria-hidden="true">⚠ </span>
+              {locationError}
+            </p>
+          )}
+        </div>
 
         <div className="intake-actions">
           <PhotoPicker

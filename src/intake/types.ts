@@ -122,6 +122,14 @@ export type IntakeBatchResult = {
   survival: PickerMetadataSurvival[];
 };
 
+export type ActiveSpotLocation = {
+  id?: string;
+  lat: number;
+  lon: number;
+  tz?: string;
+  label?: string;
+};
+
 export type CameraOrientationSnapshot = {
   headingDeg?: number;
   headingConfidence?: number;

@@ -1,6 +1,6 @@
 type Rational = [number, number];
 
-type ExifSpec = {
+export type ExifSpec = {
   make?: string;
   model?: string;
   software?: string;
@@ -223,7 +223,7 @@ function buildTiffExif(spec: ExifSpec): Uint8Array {
   return out;
 }
 
-function buildJpeg(spec?: ExifSpec): Uint8Array {
+export function buildJpeg(spec?: ExifSpec): Uint8Array {
   const segments: Uint8Array[] = [new Uint8Array([0xff, 0xd8])];
 
   if (spec) {

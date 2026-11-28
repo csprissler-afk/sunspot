@@ -33,6 +33,11 @@ export type UtcResolveOptions = {
   captureInstant?: Date;
   userConfirmedOffset?: string;
   userConfirmedTz?: string;
+  fallbackLocation?: {
+    lat: number;
+    lon: number;
+    tz?: string;
+  };
 };
 
 function parseGpsTimestampUtc(
@@ -106,10 +111,23 @@ export function resolvePhotoUtc(
 ): UtcResolveResult {
   const localRaw = raw.dateTimeOriginal ?? raw.dateTimeDigitized ?? raw.createDate;
   const localParts = localRaw ? parseWallClockParts(localRaw, raw.subSecTimeOriginal) : undefined;
-  const gpsTz =
-    raw.lat !== undefined && raw.lon !== undefined
-      ? lookupTimezoneFromGps(raw.lat, raw.lon)
+  const hasExifGps =
+    raw.lat !== undefined &&
+    raw.lon !== undefined &&
+    Number.isFinite(raw.lat) &&
+    Number.isFinite(raw.lon);
+  const exifGpsTz = hasExifGps ? lookupTimezoneFromGps(raw.lat!, raw.lon!) : undefined;
+  const hasFallbackLocation =
+    options.fallbackLocation !== undefined &&
+    Number.isFinite(options.fallbackLocation.lat) &&
+    Number.isFinite(options.fallbackLocation.lon);
+  const fallbackTz =
+    !hasExifGps && hasFallbackLocation
+      ? (options.fallbackLocation!.tz ??
+        lookupTimezoneFromGps(options.fallbackLocation!.lat, options.fallbackLocation!.lon))
       : undefined;
+  const gpsTz = exifGpsTz ?? fallbackTz;
+  const hasLocationForTz = hasExifGps || hasFallbackLocation;
 
   // 1. OffsetTimeOriginal (+ DateTimeOriginal)
   const offsetRaw = raw.offsetTimeOriginal ?? raw.offsetTimeDigitized;
@@ -205,8 +223,8 @@ export function resolvePhotoUtc(
     }
   }
 
-  // 3. DateTimeOriginal + timezone looked up from GPS coordinates
-  if (localRaw && localParts && raw.lat !== undefined && raw.lon !== undefined) {
+  // 3. DateTimeOriginal + timezone looked up from GPS coordinates (or activeSpot fallback)
+  if (localRaw && localParts && hasLocationForTz) {
     if (!gpsTz) {
       return {
         status: 'needs_user_confirmation',

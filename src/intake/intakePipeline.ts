@@ -9,6 +9,7 @@ import { evaluateImageRejection } from './rejection';
 import { groupPhotosIntoCandidateSpots } from './spotGrouper';
 import { lookupTimezoneFromGps } from './timezone';
 import type {
+  ActiveSpotLocation,
   CameraOrientationSnapshot,
   IntakeBatchResult,
   IntakePhotoItem,
@@ -31,6 +32,7 @@ export type IntakeInputEntry =
 export type ProcessIntakeOptions = {
   createPreviewUrls?: boolean;
   idPrefix?: string;
+  activeSpot?: ActiveSpotLocation;
 };
 
 let idCounter = 0;
@@ -198,6 +200,15 @@ export async function processIntakeFiles(
   const report: IntakeReportRow[] = [];
   const survival: PickerMetadataSurvival[] = [];
 
+  const activeSpot =
+    options.activeSpot &&
+    Number.isFinite(options.activeSpot.lat) &&
+    Number.isFinite(options.activeSpot.lon) &&
+    Math.abs(options.activeSpot.lat) <= 90 &&
+    Math.abs(options.activeSpot.lon) <= 180
+      ? options.activeSpot
+      : undefined;
+
   for (const entry of entries) {
     const isWrapped =
       typeof entry === 'object' &&
@@ -210,7 +221,9 @@ export async function processIntakeFiles(
       : undefined;
 
     const parsed = await parseImageMetadata(data, override);
-    const rejection = evaluateImageRejection(parsed);
+    const rejection = evaluateImageRejection(parsed, {
+      allowMissingLocation: Boolean(activeSpot),
+    });
     if (rejection) {
       const survivalRow = buildSurvivalRecord(parsed, 'rejected', {
         rejectionReason: rejection.reasonCode,
@@ -238,7 +251,18 @@ export async function processIntakeFiles(
       ? createLocalPreviewUrl(data, parsed.thumbnailBytes)
       : undefined;
 
-    const utcRes = resolvePhotoUtc(parsed.raw, { source: 'picker' });
+    const hasExifGps =
+      parsed.raw.lat !== undefined &&
+      parsed.raw.lon !== undefined &&
+      Number.isFinite(parsed.raw.lat) &&
+      Number.isFinite(parsed.raw.lon);
+    const effectiveLat = hasExifGps ? parsed.raw.lat : activeSpot?.lat;
+    const effectiveLon = hasExifGps ? parsed.raw.lon : activeSpot?.lon;
+
+    const utcRes = resolvePhotoUtc(parsed.raw, {
+      source: 'picker',
+      fallbackLocation: !hasExifGps ? activeSpot : undefined,
+    });
 
     if (utcRes.status === 'resolved') {
       const survivalRow = buildSurvivalRecord(parsed, 'accepted', {
@@ -257,8 +281,8 @@ export async function processIntakeFiles(
         utcMethod: utcRes.utcMethod,
         utcConfidence: utcRes.utcConfidence,
         tz: utcRes.tz,
-        lat: parsed.raw.lat,
-        lon: parsed.raw.lon,
+        lat: effectiveLat,
+        lon: effectiveLon,
         headingDeg: parsed.raw.headingDeg,
         headingConfidence,
         source: 'picker',
@@ -302,8 +326,8 @@ export async function processIntakeFiles(
         fileName: parsed.fileName,
         mimeType: parsed.mimeType,
         localTimestamp: utcRes.localTimestamp,
-        lat: parsed.raw.lat!,
-        lon: parsed.raw.lon!,
+        lat: effectiveLat!,
+        lon: effectiveLon!,
         suggestedTz: utcRes.suggestedTz,
         candidateOffsets: utcRes.candidateOffsets,
         headingDeg: parsed.raw.headingDeg,
@@ -324,8 +348,8 @@ export async function processIntakeFiles(
         source: survivalRow.source,
         status: 'pending',
         tz: utcRes.suggestedTz,
-        lat: parsed.raw.lat,
-        lon: parsed.raw.lon,
+        lat: effectiveLat,
+        lon: effectiveLon,
         headingDeg: parsed.raw.headingDeg,
         userMessage: pendingItem.promptMessage,
         gpsSurvived: survivalRow.gpsSurvived,

@@ -11,7 +11,7 @@ import {
   resolvePhotoUtc,
   summarizePickerSurvival,
 } from './index';
-import { createFixtureSet } from './__fixtures__/generateFixtures';
+import { buildJpeg, createFixtureSet } from './__fixtures__/generateFixtures';
 import manifestJson from './__fixtures__/manifest.json';
 
 type ManifestItem = {
@@ -423,6 +423,147 @@ describe('Phase 1b Photo Intake — EXIF/HEIC, UTC resolution, grouping & reject
     expect(batch.rejected[0]).toMatchObject({
       fileName: 'truncated_no_eoi.jpg',
       reasonCode: 'corrupt_file',
+    });
+  });
+
+  it('accepts GPS-stripped photos with activeSpot fallback, preserves gpsSurvived=false, and still rejects missing timestamps', async () => {
+    const fixtures = loadFixtureEntries();
+    const missingLocWithOffset = fixtures.find(
+      (f) => f.item.fileName === '14_missing_location.jpg',
+    )!.entry;
+    const missingTimeWithGps = fixtures.find(
+      (f) => f.item.fileName === '15_missing_timestamp.jpg',
+    )!.entry;
+    const strippedWhatsapp = fixtures.find(
+      (f) => f.item.fileName === '12_stripped_whatsapp.jpg',
+    )!.entry;
+
+    // Android picker stripped GPS and OffsetTimeOriginal, leaving DateTimeOriginal only
+    const androidDtoOnlyBytes = buildJpeg({
+      make: 'Samsung',
+      model: 'Galaxy S23 Ultra',
+      dateTimeOriginal: '2026:06:21 14:30:00',
+    });
+
+    const activeSpot = {
+      id: 'spot-patio',
+      lat: 44.0084,
+      lon: -77.1406,
+      label: 'Back patio',
+    };
+
+    // 1. Without activeSpot: missing_location rejection behaves identically to before
+    const withoutSpot = await processIntakeFiles([missingLocWithOffset]);
+    expect(withoutSpot.accepted).toHaveLength(0);
+    expect(withoutSpot.rejected).toHaveLength(1);
+    expect(withoutSpot.rejected[0]).toMatchObject({
+      fileName: '14_missing_location.jpg',
+      reasonCode: 'missing_location',
+    });
+    expect(withoutSpot.survival[0]?.gpsSurvived).toBe(false);
+
+    // 2. With activeSpot set: GPS-stripped photos with DateTimeOriginal (with and without OffsetTimeOriginal) are accepted
+    const withSpot = await processIntakeFiles(
+      [
+        missingLocWithOffset,
+        {
+          data: androidDtoOnlyBytes,
+          fileName: 'android_picker_dto_only.jpg',
+          mimeType: 'image/jpeg',
+        },
+        missingTimeWithGps,
+        strippedWhatsapp,
+      ],
+      { activeSpot },
+    );
+
+    expect(withSpot.accepted).toHaveLength(2);
+    expect(withSpot.rejected).toHaveLength(2);
+
+    const acceptedWithOffset = withSpot.accepted.find(
+      (a) => a.record.fileName === '14_missing_location.jpg',
+    );
+    expect(acceptedWithOffset?.record).toMatchObject({
+      utc: '2026-06-21T17:10:00.000Z',
+      utcMethod: 'offsetTimeOriginal',
+      tz: 'America/Toronto',
+      lat: activeSpot.lat,
+      lon: activeSpot.lon,
+    });
+
+    const acceptedDtoOnly = withSpot.accepted.find(
+      (a) => a.record.fileName === 'android_picker_dto_only.jpg',
+    );
+    expect(acceptedDtoOnly?.record).toMatchObject({
+      utc: '2026-06-21T18:30:00.000Z',
+      utcMethod: 'gpsTimezoneLookup',
+      tz: 'America/Toronto',
+      lat: activeSpot.lat,
+      lon: activeSpot.lon,
+    });
+
+    // gpsSurvived MUST remain false when EXIF GPS was absent in the file itself
+    const offsetSurvival = withSpot.survival.find(
+      (s) => s.fileName === '14_missing_location.jpg',
+    );
+    const dtoOnlySurvival = withSpot.survival.find(
+      (s) => s.fileName === 'android_picker_dto_only.jpg',
+    );
+    expect(offsetSurvival).toMatchObject({
+      status: 'accepted',
+      gpsSurvived: false,
+      dateTimeOriginalSurvived: true,
+      offsetTimeOriginalSurvived: true,
+    });
+    expect(dtoOnlySurvival).toMatchObject({
+      status: 'accepted',
+      gpsSurvived: false,
+      dateTimeOriginalSurvived: true,
+      offsetTimeOriginalSurvived: false,
+    });
+
+    const dtoReportRow = withSpot.report.find(
+      (r) => r.fileName === 'android_picker_dto_only.jpg',
+    );
+    expect(dtoReportRow?.gpsSurvived).toBe(false);
+    expect(dtoReportRow?.lat).toBe(activeSpot.lat);
+    expect(dtoReportRow?.lon).toBe(activeSpot.lon);
+
+    // Grouped cleanly into 1 candidate spot
+    expect(withSpot.groups).toHaveLength(1);
+    expect(withSpot.groups[0]?.photoIds).toHaveLength(2);
+    expect(withSpot.groups[0]?.centerLat).toBeCloseTo(activeSpot.lat, 5);
+    expect(withSpot.groups[0]?.centerLon).toBeCloseTo(activeSpot.lon, 5);
+
+    // Photos with missing timestamp or stripped EXIF are still rejected
+    expect(
+      withSpot.rejected.find((r) => r.fileName === '15_missing_timestamp.jpg')?.reasonCode,
+    ).toBe('missing_timestamp');
+    expect(
+      withSpot.rejected.find((r) => r.fileName === '12_stripped_whatsapp.jpg')?.reasonCode,
+    ).toBe('stripped_exif');
+
+    // 3. Explicit activeSpot.tz is honored when EXIF GPS is absent
+    const explicitTzBatch = await processIntakeFiles(
+      [
+        {
+          data: androidDtoOnlyBytes,
+          fileName: 'explicit_tz.jpg',
+          mimeType: 'image/jpeg',
+        },
+      ],
+      {
+        activeSpot: {
+          lat: 44.0084,
+          lon: -77.1406,
+          tz: 'America/Winnipeg', // CDT = UTC-5 -> 14:30 local = 19:30Z
+        },
+      },
+    );
+    expect(explicitTzBatch.accepted).toHaveLength(1);
+    expect(explicitTzBatch.accepted[0]?.record).toMatchObject({
+      utc: '2026-06-21T19:30:00.000Z',
+      tz: 'America/Winnipeg',
     });
   });
 });

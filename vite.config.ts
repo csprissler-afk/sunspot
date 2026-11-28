@@ -12,7 +12,7 @@ export default defineConfig({
     },
   },
   plugins: [
-    basicSsl(),
+    ...(process.env.VITE_NO_SSL === '1' ? [] : [basicSsl()]),
     react(),
     VitePWA({
       registerType: 'autoUpdate',

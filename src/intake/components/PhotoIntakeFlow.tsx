@@ -264,7 +264,6 @@ export function PhotoIntakeFlow({ initialSpot, onComplete }: PhotoIntakeFlowProp
     setCopyFeedback(undefined);
     setShowRawDiagnostic(false);
     setLocationError(undefined);
-    setActiveSpot(initialSpot);
     setStep('add');
   };
 

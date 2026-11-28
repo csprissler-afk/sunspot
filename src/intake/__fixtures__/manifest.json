@@ -1,0 +1,161 @@
+[
+  {
+    "fileName": "01_picton_summer_offset.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-06-21T17:10:00.000Z",
+    "expectedUtcMethod": "offsetTimeOriginal",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 308
+  },
+  {
+    "fileName": "02_picton_winter_offset.heic",
+    "mimeType": "image/heic",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-12-21T17:07:00.000Z",
+    "expectedUtcMethod": "offsetTimeOriginal",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 425
+  },
+  {
+    "fileName": "03_gps_stamp_only.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-08-15T19:00:00.000Z",
+    "expectedUtcMethod": "gpsTimestamp",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 348
+  },
+  {
+    "fileName": "04_gps_stamp_no_dto.heic",
+    "mimeType": "image/heic",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-09-22T20:00:00.000Z",
+    "expectedUtcMethod": "gpsTimestamp",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 415
+  },
+  {
+    "fileName": "05_tz_lookup_summer_dst.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-06-21T14:00:00.000Z",
+    "expectedUtcMethod": "gpsTimezoneLookup",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 260
+  },
+  {
+    "fileName": "06_tz_lookup_winter_std.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-12-21T20:30:00.000Z",
+    "expectedUtcMethod": "gpsTimezoneLookup",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 286
+  },
+  {
+    "fileName": "07_tz_lookup_london_bst.heic",
+    "mimeType": "image/heic",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-07-10T11:00:00.000Z",
+    "expectedUtcMethod": "gpsTimezoneLookup",
+    "expectedTz": "Europe/London",
+    "spotGroupKey": "C",
+    "byteLength": 409
+  },
+  {
+    "fileName": "08_spot_a_partner_8m.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-06-21T22:30:00.000Z",
+    "expectedUtcMethod": "offsetTimeOriginal",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 308
+  },
+  {
+    "fileName": "09_spot_opposite_heading.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-06-21T17:15:00.000Z",
+    "expectedUtcMethod": "offsetTimeOriginal",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "B",
+    "byteLength": 308
+  },
+  {
+    "fileName": "10_spot_far_40m_android.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-06-21T17:20:00.000Z",
+    "expectedUtcMethod": "gpsTimezoneLookup",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "D",
+    "byteLength": 256
+  },
+  {
+    "fileName": "18_clock_skew_gps_trusted.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "accepted",
+    "expectedUtc": "2026-08-15T19:00:00.000Z",
+    "expectedUtcMethod": "gpsTimestamp",
+    "expectedTz": "America/Toronto",
+    "spotGroupKey": "A",
+    "byteLength": 348
+  },
+  {
+    "fileName": "11_dst_ambiguous_fallback.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "pending",
+    "expectedTz": "America/Toronto",
+    "byteLength": 246
+  },
+  {
+    "fileName": "12_stripped_whatsapp.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "stripped_exif",
+    "byteLength": 28
+  },
+  {
+    "fileName": "13_screenshot_iphone.png",
+    "mimeType": "image/png",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "stripped_exif",
+    "byteLength": 45
+  },
+  {
+    "fileName": "14_missing_location.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "missing_location",
+    "byteLength": 158
+  },
+  {
+    "fileName": "15_missing_timestamp.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "missing_timestamp",
+    "byteLength": 206
+  },
+  {
+    "fileName": "16_corrupt_truncated.jpg",
+    "mimeType": "image/jpeg",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "corrupt_file",
+    "byteLength": 8
+  },
+  {
+    "fileName": "17_unsupported_document.pdf",
+    "mimeType": "application/pdf",
+    "expectedStatus": "rejected",
+    "expectedRejectionReason": "unsupported_format",
+    "byteLength": 24
+  }
+]

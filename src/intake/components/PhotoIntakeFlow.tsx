@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PhotoRejection, SpotCandidateGroup } from '@contracts/types';
-import { processIntakeFiles, resolvePendingPhoto } from '../intakePipeline';
+import {
+  processIntakeFiles,
+  resolvePendingPhoto,
+  summarizePickerSurvival,
+} from '../intakePipeline';
 import { groupPhotosIntoCandidateSpots } from '../spotGrouper';
 import type {
   IntakePhotoItem,
@@ -20,6 +24,45 @@ export type PhotoIntakeFlowProps = {
   onComplete?: (items: IntakePhotoItem[], groups: SpotCandidateGroup[]) => void;
 };
 
+function SurvivalBadge({ survived, label }: { survived: boolean; label: string }) {
+  return (
+    <span
+      className={survived ? 'intake-tag-ok' : 'intake-tag-miss'}
+      aria-label={`${label}: ${survived ? 'survived' : 'missing'}`}
+    >
+      {survived ? '✓' : '✗'}
+    </span>
+  );
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand copy on restricted mobile contexts.
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
 /**
  * Accessible <= 3-screen photo intake flow:
  * 1. Add photos (picker or camera)
@@ -37,6 +80,8 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
   const [ghostCoords, setGhostCoords] = useState<{ lat: number; lon: number } | undefined>(
     undefined,
   );
+  const [copyFeedback, setCopyFeedback] = useState<string | undefined>(undefined);
+  const [showRawDiagnostic, setShowRawDiagnostic] = useState(false);
 
   const previewUrlsRef = useRef<Set<string>>(new Set());
 
@@ -60,6 +105,8 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
 
   const handleFilesSelected = async (files: File[]) => {
     setIsBusy(true);
+    setCopyFeedback(undefined);
+    setShowRawDiagnostic(false);
     try {
       const batch = await processIntakeFiles(files, { createPreviewUrls: true });
       setItems((prev) => [...prev, ...batch.accepted]);
@@ -97,6 +144,8 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
       {
         fileName: enriched.record.fileName,
         mimeType: enriched.record.mimeType,
+        fileSizeBytes: enriched.fileSizeBytes ?? 0,
+        source: 'camera',
         status: 'accepted',
         utc: enriched.record.utc,
         utcMethod: enriched.record.utcMethod,
@@ -105,8 +154,14 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
         lat: enriched.record.lat,
         lon: enriched.record.lon,
         headingDeg: enriched.record.headingDeg,
+        gpsSurvived: false,
+        dateTimeOriginalSurvived: false,
+        offsetTimeOriginalSurvived: false,
+        gpsImgDirectionSurvived: false,
       },
     ]);
+    setCopyFeedback(undefined);
+    setShowRawDiagnostic(false);
     setGhostItem(undefined);
     setGhostCoords(undefined);
     setStep('review');
@@ -161,6 +216,8 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
     setReportRows([]);
     setGhostItem(undefined);
     setGhostCoords(undefined);
+    setCopyFeedback(undefined);
+    setShowRawDiagnostic(false);
     setStep('add');
   };
 
@@ -262,41 +319,107 @@ export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
             </div>
           )}
 
-          {reportRows.length > 0 && (
-            <details className="intake-details">
-              <summary className="intake-summary">Details (timestamps &amp; locations)</summary>
-              <div className="intake-table-wrap">
-                <table className="intake-table">
-                  <thead>
-                    <tr>
-                      <th>File</th>
-                      <th>Status</th>
-                      <th>UTC</th>
-                      <th>Method</th>
-                      <th>Confidence</th>
-                      <th>Time zone</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reportRows.map((row, idx) => (
-                      <tr key={`${row.fileName}-${idx}`}>
-                        <td>{row.fileName}</td>
-                        <td>{row.status}</td>
-                        <td>{row.utc ?? '-'}</td>
-                        <td>{row.utcMethod ?? row.reasonCode ?? '-'}</td>
-                        <td>
-                          {row.utcConfidence !== undefined
-                            ? row.utcConfidence.toFixed(2)
-                            : '-'}
-                        </td>
-                        <td>{row.tz ?? '-'}</td>
+          {reportRows.length > 0 && (() => {
+            const survivalSummary = summarizePickerSurvival(reportRows);
+            const handleCopyDiagnostic = async () => {
+              const copied = await copyTextToClipboard(survivalSummary.textReport);
+              if (copied) {
+                setCopyFeedback('Copied diagnostic report!');
+                setShowRawDiagnostic(false);
+              } else {
+                setCopyFeedback('Clipboard unavailable — copy text below:');
+                setShowRawDiagnostic(true);
+              }
+            };
+
+            return (
+              <details className="intake-details">
+                <summary className="intake-summary">Details (timestamps &amp; locations)</summary>
+                <div className="intake-diagnostic-bar">
+                  <p className="intake-diagnostic-summary">
+                    <strong>Tag survival:</strong>{' '}
+                    {`GPS: ${survivalSummary.gpsSurvived}/${survivalSummary.total} · DateTimeOriginal: ${survivalSummary.dateTimeOriginalSurvived}/${survivalSummary.total} · OffsetTimeOriginal: ${survivalSummary.offsetTimeOriginalSurvived}/${survivalSummary.total} · GPSImgDirection: ${survivalSummary.gpsImgDirectionSurvived}/${survivalSummary.total}`}
+                  </p>
+                  <div className="intake-diagnostic-actions">
+                    <button
+                      type="button"
+                      className="intake-btn intake-btn-secondary"
+                      onClick={() => void handleCopyDiagnostic()}
+                    >
+                      Copy diagnostic report
+                    </button>
+                    {copyFeedback && (
+                      <span
+                        className="intake-diagnostic-feedback"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {copyFeedback}
+                      </span>
+                    )}
+                  </div>
+                  {showRawDiagnostic && (
+                    <pre className="intake-diagnostic-pre">{survivalSummary.textReport}</pre>
+                  )}
+                </div>
+                <div className="intake-table-wrap">
+                  <table className="intake-table">
+                    <thead>
+                      <tr>
+                        <th>File</th>
+                        <th>Status</th>
+                        <th>GPS</th>
+                        <th>DTO</th>
+                        <th>Offset</th>
+                        <th>Heading</th>
+                        <th>UTC</th>
+                        <th>Method</th>
+                        <th>Confidence</th>
+                        <th>Time zone</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </details>
-          )}
+                    </thead>
+                    <tbody>
+                      {reportRows.map((row, idx) => (
+                        <tr key={`${row.fileName}-${idx}`}>
+                          <td>{row.fileName}</td>
+                          <td>{row.status}</td>
+                          <td>
+                            <SurvivalBadge survived={row.gpsSurvived} label="GPS" />
+                          </td>
+                          <td>
+                            <SurvivalBadge
+                              survived={row.dateTimeOriginalSurvived}
+                              label="DateTimeOriginal"
+                            />
+                          </td>
+                          <td>
+                            <SurvivalBadge
+                              survived={row.offsetTimeOriginalSurvived}
+                              label="OffsetTimeOriginal"
+                            />
+                          </td>
+                          <td>
+                            <SurvivalBadge
+                              survived={row.gpsImgDirectionSurvived}
+                              label="GPSImgDirection"
+                            />
+                          </td>
+                          <td>{row.utc ?? '-'}</td>
+                          <td>{row.utcMethod ?? row.reasonCode ?? '-'}</td>
+                          <td>
+                            {row.utcConfidence !== undefined
+                              ? row.utcConfidence.toFixed(2)
+                              : '-'}
+                          </td>
+                          <td>{row.tz ?? '-'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            );
+          })()}
         </section>
       </div>
     );

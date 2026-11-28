@@ -9,6 +9,7 @@ import {
   processIntakeFiles,
   resolvePendingPhoto,
   resolvePhotoUtc,
+  summarizePickerSurvival,
 } from './index';
 import { createFixtureSet } from './__fixtures__/generateFixtures';
 import manifestJson from './__fixtures__/manifest.json';
@@ -269,5 +270,126 @@ describe('Phase 1b Photo Intake — EXIF/HEIC, UTC resolution, grouping & reject
       expect(msg.endsWith('.')).toBe(true);
       expect(msg).not.toMatch(/\b(exif|utc|mime|gpsimgdirection|metadata)\b/i);
     }
+  });
+
+  it('tracks the 4 metadata survival flags across accepted, pending, and rejected photos, logs structured diagnostics, and summarizes batches', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const fixtures = loadFixtureEntries();
+    const batch = await processIntakeFiles(fixtures.map((f) => f.entry));
+
+    // Verify console.info diagnostic payload
+    const diagCall = infoSpy.mock.calls.find(
+      (call) => call[0] === '[SunSpot intake diagnostic]',
+    );
+    infoSpy.mockRestore();
+
+    expect(diagCall).toBeDefined();
+    const payload = diagCall?.[1] as {
+      summary: string;
+      totals: Record<string, number>;
+      photos: Array<Record<string, unknown>>;
+    };
+    expect(payload.summary).toContain('GPS: 13/18 survived');
+    expect(payload.totals.total).toBe(18);
+    expect(payload.totals.gpsSurvived).toBe(13);
+    expect(payload.totals.dateTimeOriginalSurvived).toBe(12);
+    expect(payload.totals.offsetTimeOriginalSurvived).toBe(5);
+    expect(payload.totals.gpsImgDirectionSurvived).toBe(9);
+    expect(payload.photos).toHaveLength(18);
+    // Ensure no raw image bytes were logged
+    expect(JSON.stringify(payload)).not.toContain('"bytes"');
+
+    // Verify per-photo survival flags across accepted, pending, and rejected fixtures
+    expect(batch.survival).toHaveLength(18);
+    const byName = new Map(batch.survival.map((s) => [s.fileName, s]));
+
+    // Accepted with all 4 tags
+    expect(byName.get('01_picton_summer_offset.jpg')).toMatchObject({
+      source: 'picker',
+      status: 'accepted',
+      utcMethod: 'offsetTimeOriginal',
+      gpsSurvived: true,
+      dateTimeOriginalSurvived: true,
+      offsetTimeOriginalSurvived: true,
+      gpsImgDirectionSurvived: true,
+    });
+
+    // Accepted via GPS timestamp without DateTimeOriginal or OffsetTimeOriginal
+    expect(byName.get('04_gps_stamp_no_dto.heic')).toMatchObject({
+      source: 'picker',
+      status: 'accepted',
+      utcMethod: 'gpsTimestamp',
+      gpsSurvived: true,
+      dateTimeOriginalSurvived: false,
+      offsetTimeOriginalSurvived: false,
+      gpsImgDirectionSurvived: true,
+    });
+
+    // Pending (DST ambiguous)
+    expect(byName.get('11_dst_ambiguous_fallback.jpg')).toMatchObject({
+      source: 'picker',
+      status: 'pending',
+      gpsSurvived: true,
+      dateTimeOriginalSurvived: true,
+      offsetTimeOriginalSurvived: false,
+      gpsImgDirectionSurvived: false,
+    });
+
+    // Rejected but partial EXIF tags survived before rejection
+    expect(byName.get('14_missing_location.jpg')).toMatchObject({
+      source: 'picker',
+      status: 'rejected',
+      rejectionReason: 'missing_location',
+      gpsSurvived: false,
+      dateTimeOriginalSurvived: true,
+      offsetTimeOriginalSurvived: true,
+      gpsImgDirectionSurvived: false,
+    });
+
+    expect(byName.get('15_missing_timestamp.jpg')).toMatchObject({
+      source: 'picker',
+      status: 'rejected',
+      rejectionReason: 'missing_timestamp',
+      gpsSurvived: true,
+      dateTimeOriginalSurvived: false,
+      offsetTimeOriginalSurvived: false,
+      gpsImgDirectionSurvived: false,
+    });
+
+    // Stripped / corrupt / unsupported
+    expect(byName.get('12_stripped_whatsapp.jpg')).toMatchObject({
+      status: 'rejected',
+      rejectionReason: 'stripped_exif',
+      gpsSurvived: false,
+      dateTimeOriginalSurvived: false,
+      offsetTimeOriginalSurvived: false,
+      gpsImgDirectionSurvived: false,
+    });
+    expect(byName.get('16_corrupt_truncated.jpg')).toMatchObject({
+      status: 'rejected',
+      rejectionReason: 'corrupt_file',
+      gpsSurvived: false,
+      dateTimeOriginalSurvived: false,
+      offsetTimeOriginalSurvived: false,
+      gpsImgDirectionSurvived: false,
+    });
+
+    // Verify summarizePickerSurvival on both IntakeBatchResult and IntakeReportRow[]
+    const fromBatch = summarizePickerSurvival(batch);
+    const fromReport = summarizePickerSurvival(batch.report);
+    expect(fromBatch.total).toBe(18);
+    expect(fromBatch.accepted).toBe(11);
+    expect(fromBatch.pending).toBe(1);
+    expect(fromBatch.rejected).toBe(6);
+    expect(fromBatch.gpsSurvived).toBe(13);
+    expect(fromBatch.dateTimeOriginalSurvived).toBe(12);
+    expect(fromBatch.offsetTimeOriginalSurvived).toBe(5);
+    expect(fromBatch.gpsImgDirectionSurvived).toBe(9);
+    expect(fromReport.textReport).toBe(fromBatch.textReport);
+    expect(fromBatch.textReport).toContain('GPS: 13/18');
+    expect(fromBatch.textReport).toContain('DateTimeOriginal: 12/18');
+    expect(fromBatch.textReport).toContain('OffsetTimeOriginal: 5/18');
+    expect(fromBatch.textReport).toContain('GPSImgDirection: 9/18');
+    expect(fromBatch.textReport).toContain('14_missing_location.jpg');
   });
 });

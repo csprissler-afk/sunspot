@@ -61,11 +61,42 @@ export type IntakePhotoItem = {
   record: PhotoRecord;
   previewUrl?: string;
   clockSkewWarning?: string;
+  fileSizeBytes?: number;
+};
+
+export type PickerMetadataSurvival = {
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  source: 'picker' | 'camera';
+  gpsSurvived: boolean;
+  dateTimeOriginalSurvived: boolean;
+  offsetTimeOriginalSurvived: boolean;
+  gpsImgDirectionSurvived: boolean;
+  status: 'accepted' | 'pending' | 'rejected';
+  utcMethod?: UtcResolutionMethod;
+  rejectionReason?: PhotoRejectionReason;
+};
+
+export type PickerSurvivalSummary = {
+  total: number;
+  accepted: number;
+  pending: number;
+  rejected: number;
+  gpsSurvived: number;
+  dateTimeOriginalSurvived: number;
+  offsetTimeOriginalSurvived: number;
+  gpsImgDirectionSurvived: number;
+  userAgent?: string;
+  rows: PickerMetadataSurvival[];
+  textReport: string;
 };
 
 export type IntakeReportRow = {
   fileName: string;
   mimeType: string;
+  fileSizeBytes: number;
+  source: 'picker' | 'camera';
   status: 'accepted' | 'rejected' | 'pending';
   utc?: string;
   utcMethod?: UtcResolutionMethod;
@@ -76,6 +107,10 @@ export type IntakeReportRow = {
   headingDeg?: number;
   reasonCode?: PhotoRejectionReason;
   userMessage?: string;
+  gpsSurvived: boolean;
+  dateTimeOriginalSurvived: boolean;
+  offsetTimeOriginalSurvived: boolean;
+  gpsImgDirectionSurvived: boolean;
 };
 
 export type IntakeBatchResult = {
@@ -84,6 +119,7 @@ export type IntakeBatchResult = {
   pending: PendingTimezoneConfirmation[];
   groups: SpotCandidateGroup[];
   report: IntakeReportRow[];
+  survival: PickerMetadataSurvival[];
 };
 
 export type CameraOrientationSnapshot = {

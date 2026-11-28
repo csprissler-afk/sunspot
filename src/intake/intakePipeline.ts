@@ -1,4 +1,9 @@
-import type { PhotoRecord, PhotoRejection } from '@contracts/types';
+import type {
+  PhotoRecord,
+  PhotoRejection,
+  PhotoRejectionReason,
+  UtcResolutionMethod,
+} from '@contracts/types';
 import { parseImageMetadata, type ImageByteInput } from './exifParser';
 import { evaluateImageRejection } from './rejection';
 import { groupPhotosIntoCandidateSpots } from './spotGrouper';
@@ -8,7 +13,10 @@ import type {
   IntakeBatchResult,
   IntakePhotoItem,
   IntakeReportRow,
+  ParsedImageMetadata,
   PendingTimezoneConfirmation,
+  PickerMetadataSurvival,
+  PickerSurvivalSummary,
 } from './types';
 import { resolvePhotoUtc } from './utcResolver';
 
@@ -55,6 +63,127 @@ function derivePickerHeadingConfidence(headingDeg?: number, headingRef?: string)
   return headingRef?.toUpperCase() === 'T' ? 0.75 : 0.65;
 }
 
+function getSafeUserAgent(): string | undefined {
+  if (typeof navigator === 'undefined') return undefined;
+  return typeof navigator.userAgent === 'string' && navigator.userAgent.length > 0
+    ? navigator.userAgent
+    : undefined;
+}
+
+function buildSurvivalRecord(
+  parsed: ParsedImageMetadata,
+  status: 'accepted' | 'pending' | 'rejected',
+  outcome: {
+    utcMethod?: UtcResolutionMethod;
+    rejectionReason?: PhotoRejectionReason;
+  } = {},
+): PickerMetadataSurvival {
+  return {
+    fileName: parsed.fileName,
+    mimeType: parsed.mimeType,
+    fileSizeBytes: parsed.sizeBytes,
+    source: 'picker',
+    gpsSurvived: parsed.raw.lat !== undefined && parsed.raw.lon !== undefined,
+    dateTimeOriginalSurvived: Boolean(parsed.raw.dateTimeOriginal),
+    offsetTimeOriginalSurvived: Boolean(parsed.raw.offsetTimeOriginal),
+    gpsImgDirectionSurvived: parsed.raw.headingDeg !== undefined,
+    status,
+    ...(outcome.utcMethod !== undefined ? { utcMethod: outcome.utcMethod } : {}),
+    ...(outcome.rejectionReason !== undefined
+      ? { rejectionReason: outcome.rejectionReason }
+      : {}),
+  };
+}
+
+function toSurvivalRecord(row: PickerMetadataSurvival | IntakeReportRow): PickerMetadataSurvival {
+  const rejectionReason =
+    'rejectionReason' in row
+      ? row.rejectionReason
+      : 'reasonCode' in row
+        ? row.reasonCode
+        : undefined;
+  return {
+    fileName: row.fileName,
+    mimeType: row.mimeType,
+    fileSizeBytes: row.fileSizeBytes,
+    source: row.source,
+    gpsSurvived: row.gpsSurvived,
+    dateTimeOriginalSurvived: row.dateTimeOriginalSurvived,
+    offsetTimeOriginalSurvived: row.offsetTimeOriginalSurvived,
+    gpsImgDirectionSurvived: row.gpsImgDirectionSurvived,
+    status: row.status,
+    ...(row.utcMethod !== undefined ? { utcMethod: row.utcMethod } : {}),
+    ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+  };
+}
+
+/**
+ * Compute per-tag survival counts and a plain-text copyable diagnostic summary
+ * (containing no raw image bytes or network payloads).
+ */
+export function summarizePickerSurvival(
+  input: IntakeBatchResult | readonly (PickerMetadataSurvival | IntakeReportRow)[],
+): PickerSurvivalSummary {
+  const sourceRows = Array.isArray(input)
+    ? input
+    : (input as IntakeBatchResult).survival ?? (input as IntakeBatchResult).report;
+  const rows = sourceRows.map(toSurvivalRecord);
+
+  let accepted = 0;
+  let pending = 0;
+  let rejected = 0;
+  let gpsSurvived = 0;
+  let dateTimeOriginalSurvived = 0;
+  let offsetTimeOriginalSurvived = 0;
+  let gpsImgDirectionSurvived = 0;
+
+  for (const row of rows) {
+    if (row.status === 'accepted') accepted += 1;
+    else if (row.status === 'pending') pending += 1;
+    else rejected += 1;
+
+    if (row.gpsSurvived) gpsSurvived += 1;
+    if (row.dateTimeOriginalSurvived) dateTimeOriginalSurvived += 1;
+    if (row.offsetTimeOriginalSurvived) offsetTimeOriginalSurvived += 1;
+    if (row.gpsImgDirectionSurvived) gpsImgDirectionSurvived += 1;
+  }
+
+  const total = rows.length;
+  const userAgent = getSafeUserAgent();
+  const mark = (ok: boolean) => (ok ? '✓' : '✗');
+
+  const lines: string[] = [
+    'SunSpot Intake Metadata Diagnostic',
+    ...(userAgent ? [`User-Agent: ${userAgent}`] : []),
+    `Totals (${total} photos): accepted=${accepted}, pending=${pending}, rejected=${rejected}`,
+    `Tag survival: GPS: ${gpsSurvived}/${total} · DateTimeOriginal: ${dateTimeOriginalSurvived}/${total} · OffsetTimeOriginal: ${offsetTimeOriginalSurvived}/${total} · GPSImgDirection: ${gpsImgDirectionSurvived}/${total}`,
+  ];
+
+  if (rows.length > 0) {
+    lines.push('', 'Files:');
+    for (const r of rows) {
+      const outcome = r.utcMethod ?? r.rejectionReason ?? '-';
+      lines.push(
+        `- ${r.fileName} (${r.mimeType}, ${r.fileSizeBytes} B, ${r.source}) -> ${r.status} [${outcome}] | GPS:${mark(r.gpsSurvived)} DTO:${mark(r.dateTimeOriginalSurvived)} Offset:${mark(r.offsetTimeOriginalSurvived)} Heading:${mark(r.gpsImgDirectionSurvived)}`,
+      );
+    }
+  }
+
+  return {
+    total,
+    accepted,
+    pending,
+    rejected,
+    gpsSurvived,
+    dateTimeOriginalSurvived,
+    offsetTimeOriginalSurvived,
+    gpsImgDirectionSurvived,
+    ...(userAgent ? { userAgent } : {}),
+    rows,
+    textReport: lines.join('\n'),
+  };
+}
+
 /**
  * Process selected/dropped photo files strictly on-device.
  * Never performs any network request or upload.
@@ -67,6 +196,7 @@ export async function processIntakeFiles(
   const rejected: PhotoRejection[] = [];
   const pending: PendingTimezoneConfirmation[] = [];
   const report: IntakeReportRow[] = [];
+  const survival: PickerMetadataSurvival[] = [];
 
   for (const entry of entries) {
     const isWrapped =
@@ -82,13 +212,23 @@ export async function processIntakeFiles(
     const parsed = await parseImageMetadata(data, override);
     const rejection = evaluateImageRejection(parsed);
     if (rejection) {
+      const survivalRow = buildSurvivalRecord(parsed, 'rejected', {
+        rejectionReason: rejection.reasonCode,
+      });
+      survival.push(survivalRow);
       rejected.push(rejection);
       report.push({
         fileName: parsed.fileName,
         mimeType: parsed.mimeType,
+        fileSizeBytes: survivalRow.fileSizeBytes,
+        source: survivalRow.source,
         status: 'rejected',
         reasonCode: rejection.reasonCode,
         userMessage: rejection.userMessage,
+        gpsSurvived: survivalRow.gpsSurvived,
+        dateTimeOriginalSurvived: survivalRow.dateTimeOriginalSurvived,
+        offsetTimeOriginalSurvived: survivalRow.offsetTimeOriginalSurvived,
+        gpsImgDirectionSurvived: survivalRow.gpsImgDirectionSurvived,
       });
       continue;
     }
@@ -101,6 +241,10 @@ export async function processIntakeFiles(
     const utcRes = resolvePhotoUtc(parsed.raw, { source: 'picker' });
 
     if (utcRes.status === 'resolved') {
+      const survivalRow = buildSurvivalRecord(parsed, 'accepted', {
+        utcMethod: utcRes.utcMethod,
+      });
+      survival.push(survivalRow);
       const headingConfidence = derivePickerHeadingConfidence(
         parsed.raw.headingDeg,
         parsed.raw.headingRef,
@@ -123,10 +267,13 @@ export async function processIntakeFiles(
         record,
         previewUrl,
         clockSkewWarning: utcRes.clockSkewWarning,
+        fileSizeBytes: survivalRow.fileSizeBytes,
       });
       report.push({
         fileName: record.fileName,
         mimeType: record.mimeType,
+        fileSizeBytes: survivalRow.fileSizeBytes,
+        source: survivalRow.source,
         status: 'accepted',
         utc: record.utc,
         utcMethod: record.utcMethod,
@@ -135,11 +282,17 @@ export async function processIntakeFiles(
         lat: record.lat,
         lon: record.lon,
         headingDeg: record.headingDeg,
+        gpsSurvived: survivalRow.gpsSurvived,
+        dateTimeOriginalSurvived: survivalRow.dateTimeOriginalSurvived,
+        offsetTimeOriginalSurvived: survivalRow.offsetTimeOriginalSurvived,
+        gpsImgDirectionSurvived: survivalRow.gpsImgDirectionSurvived,
       });
       continue;
     }
 
     if (utcRes.status === 'needs_user_confirmation') {
+      const survivalRow = buildSurvivalRecord(parsed, 'pending');
+      survival.push(survivalRow);
       const headingConfidence = derivePickerHeadingConfidence(
         parsed.raw.headingDeg,
         parsed.raw.headingRef,
@@ -167,12 +320,18 @@ export async function processIntakeFiles(
       report.push({
         fileName: parsed.fileName,
         mimeType: parsed.mimeType,
+        fileSizeBytes: survivalRow.fileSizeBytes,
+        source: survivalRow.source,
         status: 'pending',
         tz: utcRes.suggestedTz,
         lat: parsed.raw.lat,
         lon: parsed.raw.lon,
         headingDeg: parsed.raw.headingDeg,
         userMessage: pendingItem.promptMessage,
+        gpsSurvived: survivalRow.gpsSurvived,
+        dateTimeOriginalSurvived: survivalRow.dateTimeOriginalSurvived,
+        offsetTimeOriginalSurvived: survivalRow.offsetTimeOriginalSurvived,
+        gpsImgDirectionSurvived: survivalRow.gpsImgDirectionSurvived,
       });
       continue;
     }
@@ -183,18 +342,47 @@ export async function processIntakeFiles(
       userMessage:
         "This photo doesn't say when it was taken, so try another photo or take a fresh one here.",
     };
+    const survivalRow = buildSurvivalRecord(parsed, 'rejected', {
+      rejectionReason: fallbackRejection.reasonCode,
+    });
+    survival.push(survivalRow);
     rejected.push(fallbackRejection);
     report.push({
       fileName: parsed.fileName,
       mimeType: parsed.mimeType,
+      fileSizeBytes: survivalRow.fileSizeBytes,
+      source: survivalRow.source,
       status: 'rejected',
       reasonCode: fallbackRejection.reasonCode,
       userMessage: fallbackRejection.userMessage,
+      gpsSurvived: survivalRow.gpsSurvived,
+      dateTimeOriginalSurvived: survivalRow.dateTimeOriginalSurvived,
+      offsetTimeOriginalSurvived: survivalRow.offsetTimeOriginalSurvived,
+      gpsImgDirectionSurvived: survivalRow.gpsImgDirectionSurvived,
+    });
+  }
+
+  if (survival.length > 0) {
+    const summary = summarizePickerSurvival(survival);
+    console.info('[SunSpot intake diagnostic]', {
+      summary: `GPS: ${summary.gpsSurvived}/${summary.total} survived | DateTimeOriginal: ${summary.dateTimeOriginalSurvived}/${summary.total} | OffsetTimeOriginal: ${summary.offsetTimeOriginalSurvived}/${summary.total} | GPSImgDirection: ${summary.gpsImgDirectionSurvived}/${summary.total}`,
+      totals: {
+        total: summary.total,
+        accepted: summary.accepted,
+        pending: summary.pending,
+        rejected: summary.rejected,
+        gpsSurvived: summary.gpsSurvived,
+        dateTimeOriginalSurvived: summary.dateTimeOriginalSurvived,
+        offsetTimeOriginalSurvived: summary.offsetTimeOriginalSurvived,
+        gpsImgDirectionSurvived: summary.gpsImgDirectionSurvived,
+      },
+      ...(summary.userAgent ? { userAgent: summary.userAgent } : {}),
+      photos: summary.rows,
     });
   }
 
   const groups = groupPhotosIntoCandidateSpots(accepted.map((a) => a.record));
-  return { accepted, rejected, pending, groups, report };
+  return { accepted, rejected, pending, groups, report, survival };
 }
 
 /** Complete UTC resolution for a pending photo using explicit user confirmation (`userProvided`). */
@@ -269,7 +457,7 @@ export function createCameraCaptureItem(input: {
   };
 
   const previewUrl = createLocalPreviewUrl(input.blob);
-  return { record, previewUrl };
+  return { record, previewUrl, fileSizeBytes: input.blob.size };
 }
 
 /** Format a human-readable per-file report showing resolved UTC and resolution method. */

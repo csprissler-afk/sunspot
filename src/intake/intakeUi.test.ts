@@ -84,6 +84,40 @@ describe('Phase 1b PhotoIntakeFlow React UI', () => {
     expect(container.textContent).toContain('1 photo could not be used');
     expect(container.textContent).toContain('Take matching photo for Spot 1');
 
+    // Details panel shows tag survival summary, 4 survival columns, and Copy diagnostic report button
+    const detailsEl = container.querySelector<HTMLDetailsElement>('details.intake-details');
+    expect(detailsEl).not.toBeNull();
+    expect(detailsEl?.open).toBe(false);
+    expect(detailsEl?.textContent).toContain(
+      'GPS: 1/2 · DateTimeOriginal: 1/2 · OffsetTimeOriginal: 1/2 · GPSImgDirection: 1/2',
+    );
+    const headers = Array.from(detailsEl!.querySelectorAll('th')).map((th) => th.textContent);
+    expect(headers).toEqual(
+      expect.arrayContaining(['GPS', 'DTO', 'Offset', 'Heading']),
+    );
+    expect(detailsEl!.querySelectorAll('.intake-tag-ok')).toHaveLength(4);
+    expect(detailsEl!.querySelectorAll('.intake-tag-miss')).toHaveLength(4);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const copyBtn = Array.from(detailsEl!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Copy diagnostic report'),
+    );
+    expect(copyBtn).toBeDefined();
+    await act(async () => {
+      copyBtn!.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copiedText = writeText.mock.calls[0]?.[0] as string;
+    expect(copiedText).toContain('GPS: 1/2');
+    expect(copiedText).toContain('01_picton_summer_offset.jpg');
+    expect(copiedText).toContain('12_stripped_whatsapp.jpg');
+    expect(detailsEl?.textContent).toContain('Copied diagnostic report!');
+
     // Click "Take matching photo for Spot 1" -> Screen 2 Camera with ghost overlay
     const ghostBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Take matching photo for Spot 1'),

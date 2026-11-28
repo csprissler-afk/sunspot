@@ -308,6 +308,72 @@
   background: #eaeaea;
 }
 
+.intake-diagnostic-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  background: #ffffff;
+  border: 1px solid #999999;
+  border-radius: 10px;
+}
+
+.intake-diagnostic-summary {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #000000;
+}
+
+.intake-diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.intake-diagnostic-feedback {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #000000;
+}
+
+.intake-diagnostic-pre {
+  margin: 0;
+  padding: 0.6rem;
+  background: #f5f5f5;
+  border: 1px solid #999999;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #000000;
+}
+
+.intake-tag-ok,
+.intake-tag-miss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 0.85rem;
+  color: #000000;
+}
+
+.intake-tag-ok {
+  background: #d9f5ec;
+  border: 1.5px solid var(--color-accent, #009e73);
+}
+
+.intake-tag-miss {
+  background: #fde8dd;
+  border: 1.5px solid var(--color-warning, #d55e00);
+}
+
 .intake-select {
   min-height: 44px;
   padding: 0.5rem 0.75rem;

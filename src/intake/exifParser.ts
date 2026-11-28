@@ -198,6 +198,18 @@ function isValidCoordinates(lat?: number, lon?: number): boolean {
   return true;
 }
 
+function hasJpegEoiMarker(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 24) return false;
+  // Scan backward for EOI (0xFF 0xD9) anywhere after byte 20 so valid JPEGs with
+  // trailing 0x00 padding, Motion Photo MP4 trailers, or vendor trailers still parse.
+  for (let i = bytes.byteLength - 2; i >= 20; i--) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function toUint8Array(input: ImageByteInput): Promise<{
   bytes: Uint8Array;
   fileName: string;
@@ -276,12 +288,7 @@ export async function parseImageMetadata(
   }
 
   if (sniffed === 'jpeg') {
-    // Valid JPEGs end with EOI (0xFF 0xD9) and must exceed minimal header length.
-    const hasEoi =
-      bytes.byteLength >= 24 &&
-      bytes[bytes.byteLength - 2] === 0xff &&
-      bytes[bytes.byteLength - 1] === 0xd9;
-    if (!hasEoi) {
+    if (!hasJpegEoiMarker(bytes)) {
       return {
         fileName,
         mimeType,

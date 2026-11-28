@@ -392,4 +392,37 @@ describe('Phase 1b Photo Intake — EXIF/HEIC, UTC resolution, grouping & reject
     expect(fromBatch.textReport).toContain('GPSImgDirection: 9/18');
     expect(fromBatch.textReport).toContain('14_missing_location.jpg');
   });
+
+  it('accepts valid phone JPEGs with trailing bytes/trailers after EOI (0xFF 0xD9) while still rejecting JPEGs missing EOI', async () => {
+    const fixtures = loadFixtureEntries();
+    const base = fixtures.find(
+      (f) => f.item.fileName === '01_picton_summer_offset.jpg',
+    )!.entry.data as Uint8Array;
+
+    // Append simulated Android/Pixel Motion Photo / vendor trailer + zero padding after 0xFF 0xD9
+    const trailer = new TextEncoder().encode('ftypmp42\x00\x00\x00\x00MotionPhotoTrailer');
+    const withTrailer = new Uint8Array(base.length + trailer.length);
+    withTrailer.set(base, 0);
+    withTrailer.set(trailer, base.length);
+
+    // Truncated JPEG >= 24 bytes with SOI + header bytes but no 0xFF 0xD9 EOI marker
+    const missingEoi = new Uint8Array(40);
+    missingEoi.set([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10], 0);
+
+    const batch = await processIntakeFiles([
+      { data: withTrailer, fileName: 'pixel_motion_photo.jpg', mimeType: 'image/jpeg' },
+      { data: missingEoi, fileName: 'truncated_no_eoi.jpg', mimeType: 'image/jpeg' },
+    ]);
+
+    expect(batch.accepted).toHaveLength(1);
+    expect(batch.accepted[0]?.record.fileName).toBe('pixel_motion_photo.jpg');
+    expect(batch.accepted[0]?.record.utc).toBe('2026-06-21T17:10:00.000Z');
+    expect(batch.accepted[0]?.record.utcMethod).toBe('offsetTimeOriginal');
+
+    expect(batch.rejected).toHaveLength(1);
+    expect(batch.rejected[0]).toMatchObject({
+      fileName: 'truncated_no_eoi.jpg',
+      reasonCode: 'corrupt_file',
+    });
+  });
 });

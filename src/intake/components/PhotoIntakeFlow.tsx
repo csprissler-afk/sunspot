@@ -1,0 +1,337 @@
+import { useEffect, useRef, useState } from 'react';
+import type { PhotoRejection, SpotCandidateGroup } from '@contracts/types';
+import { processIntakeFiles, resolvePendingPhoto } from '../intakePipeline';
+import { groupPhotosIntoCandidateSpots } from '../spotGrouper';
+import type {
+  IntakePhotoItem,
+  IntakeReportRow,
+  PendingTimezoneConfirmation,
+} from '../types';
+import '../intake.css';
+import { CameraCapture } from './CameraCapture';
+import { PhotoPicker } from './PhotoPicker';
+import { RejectionList } from './RejectionList';
+import { SpotGroupList } from './SpotGroupList';
+import { TimezoneConfirmPrompt } from './TimezoneConfirmPrompt';
+
+export type IntakeScreenStep = 'add' | 'camera' | 'confirm-tz' | 'review';
+
+export type PhotoIntakeFlowProps = {
+  onComplete?: (items: IntakePhotoItem[], groups: SpotCandidateGroup[]) => void;
+};
+
+/**
+ * Accessible <= 3-screen photo intake flow:
+ * 1. Add photos (picker or camera)
+ * 2. Camera viewfinder (with ghost overlay) OR plain time-zone confirmation
+ * 3. Review grouped candidate spots, friendly rejections, and collapsible technical details
+ */
+export function PhotoIntakeFlow({ onComplete }: PhotoIntakeFlowProps) {
+  const [step, setStep] = useState<IntakeScreenStep>('add');
+  const [items, setItems] = useState<IntakePhotoItem[]>([]);
+  const [rejections, setRejections] = useState<PhotoRejection[]>([]);
+  const [pendingQueue, setPendingQueue] = useState<PendingTimezoneConfirmation[]>([]);
+  const [reportRows, setReportRows] = useState<IntakeReportRow[]>([]);
+  const [isBusy, setIsBusy] = useState(false);
+  const [ghostItem, setGhostItem] = useState<IntakePhotoItem | undefined>(undefined);
+  const [ghostCoords, setGhostCoords] = useState<{ lat: number; lon: number } | undefined>(
+    undefined,
+  );
+
+  const previewUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    for (const item of items) {
+      if (item.previewUrl) previewUrlsRef.current.add(item.previewUrl);
+    }
+  }, [items]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        for (const url of previewUrlsRef.current) {
+          URL.revokeObjectURL(url);
+        }
+      }
+    };
+  }, []);
+
+  const groups = groupPhotosIntoCandidateSpots(items.map((i) => i.record));
+
+  const handleFilesSelected = async (files: File[]) => {
+    setIsBusy(true);
+    try {
+      const batch = await processIntakeFiles(files, { createPreviewUrls: true });
+      setItems((prev) => [...prev, ...batch.accepted]);
+      setRejections((prev) => [...prev, ...batch.rejected]);
+      setReportRows((prev) => [...prev, ...batch.report]);
+
+      if (batch.pending.length > 0) {
+        setPendingQueue((prev) => [...prev, ...batch.pending]);
+        setStep('confirm-tz');
+      } else {
+        setStep('review');
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCameraCapture = (captured: IntakePhotoItem) => {
+    // Inherit spot coordinates if user took a matching shot for an existing spot and browser GPS was unavailable.
+    const enriched: IntakePhotoItem =
+      captured.record.lat === undefined && ghostCoords
+        ? {
+            ...captured,
+            record: {
+              ...captured.record,
+              lat: ghostCoords.lat,
+              lon: ghostCoords.lon,
+            },
+          }
+        : captured;
+
+    setItems((prev) => [...prev, enriched]);
+    setReportRows((prev) => [
+      ...prev,
+      {
+        fileName: enriched.record.fileName,
+        mimeType: enriched.record.mimeType,
+        status: 'accepted',
+        utc: enriched.record.utc,
+        utcMethod: enriched.record.utcMethod,
+        utcConfidence: enriched.record.utcConfidence,
+        tz: enriched.record.tz,
+        lat: enriched.record.lat,
+        lon: enriched.record.lon,
+        headingDeg: enriched.record.headingDeg,
+      },
+    ]);
+    setGhostItem(undefined);
+    setGhostCoords(undefined);
+    setStep('review');
+  };
+
+  const handlePendingConfirm = (confirmation: { offset?: string; tz?: string }) => {
+    const current = pendingQueue[0];
+    if (!current) {
+      setStep('review');
+      return;
+    }
+
+    const resolved = resolvePendingPhoto(current, confirmation);
+    if (resolved) {
+      setItems((prev) => [...prev, resolved]);
+      setReportRows((prev) =>
+        prev.map((row) =>
+          row.fileName === current.fileName && row.status === 'pending'
+            ? {
+                ...row,
+                status: 'accepted',
+                utc: resolved.record.utc,
+                utcMethod: resolved.record.utcMethod,
+                utcConfidence: resolved.record.utcConfidence,
+                tz: resolved.record.tz,
+                userMessage: undefined,
+              }
+            : row,
+        ),
+      );
+    }
+
+    const rest = pendingQueue.slice(1);
+    setPendingQueue(rest);
+    if (rest.length === 0) {
+      setStep('review');
+    }
+  };
+
+  const handlePendingSkip = () => {
+    const rest = pendingQueue.slice(1);
+    setPendingQueue(rest);
+    if (rest.length === 0) {
+      setStep('review');
+    }
+  };
+
+  const handleReset = () => {
+    setItems([]);
+    setRejections([]);
+    setPendingQueue([]);
+    setReportRows([]);
+    setGhostItem(undefined);
+    setGhostCoords(undefined);
+    setStep('add');
+  };
+
+  if (step === 'camera') {
+    return (
+      <div className="intake-root">
+        <CameraCapture
+          ghostPhotoUrl={ghostItem?.previewUrl}
+          ghostLabel={
+            ghostItem ? `Previous shot ${ghostItem.record.fileName}` : undefined
+          }
+          onCapture={handleCameraCapture}
+          onCancel={() => {
+            setGhostItem(undefined);
+            setGhostCoords(undefined);
+            setStep(items.length > 0 || rejections.length > 0 ? 'review' : 'add');
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (step === 'confirm-tz' && pendingQueue[0]) {
+    return (
+      <div className="intake-root">
+        <TimezoneConfirmPrompt
+          pending={pendingQueue[0]}
+          onConfirm={handlePendingConfirm}
+          onSkip={handlePendingSkip}
+        />
+      </div>
+    );
+  }
+
+  if (step === 'review') {
+    return (
+      <div className="intake-root">
+        <section className="intake-card" aria-label="Photo review">
+          <h1 className="intake-heading">☀ Ready for your spot</h1>
+          <p className="intake-subcopy">
+            {items.length > 0
+              ? `Checked ${items.length + rejections.length} photos on this device.`
+              : 'No usable photos were added yet.'}
+          </p>
+
+          <div className="intake-actions" style={{ marginBottom: '1rem' }}>
+            <PhotoPicker
+              onFilesSelected={(files) => void handleFilesSelected(files)}
+              disabled={isBusy}
+              label="Add more photos"
+            />
+            <button
+              type="button"
+              className="intake-btn intake-btn-secondary"
+              onClick={() => {
+                setGhostItem(undefined);
+                setGhostCoords(undefined);
+                setStep('camera');
+              }}
+            >
+              <span aria-hidden="true">📷</span>
+              <span>Take a photo</span>
+            </button>
+            {onComplete && items.length > 0 && (
+              <button
+                type="button"
+                className="intake-btn intake-btn-accent"
+                onClick={() => onComplete(items, groups)}
+              >
+                ✓ Continue
+              </button>
+            )}
+            <button
+              type="button"
+              className="intake-btn intake-btn-secondary"
+              onClick={handleReset}
+            >
+              Start over
+            </button>
+          </div>
+
+          <SpotGroupList
+            groups={groups}
+            items={items}
+            onTakeMatchingShot={(group, latest) => {
+              setGhostItem(latest);
+              setGhostCoords(
+                group.centerLat !== undefined && group.centerLon !== undefined
+                  ? { lat: group.centerLat, lon: group.centerLon }
+                  : undefined,
+              );
+              setStep('camera');
+            }}
+          />
+
+          {rejections.length > 0 && (
+            <div style={{ marginTop: '1rem' }}>
+              <RejectionList rejections={rejections} />
+            </div>
+          )}
+
+          {reportRows.length > 0 && (
+            <details className="intake-details">
+              <summary className="intake-summary">Details (timestamps &amp; locations)</summary>
+              <div className="intake-table-wrap">
+                <table className="intake-table">
+                  <thead>
+                    <tr>
+                      <th>File</th>
+                      <th>Status</th>
+                      <th>UTC</th>
+                      <th>Method</th>
+                      <th>Confidence</th>
+                      <th>Time zone</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reportRows.map((row, idx) => (
+                      <tr key={`${row.fileName}-${idx}`}>
+                        <td>{row.fileName}</td>
+                        <td>{row.status}</td>
+                        <td>{row.utc ?? '-'}</td>
+                        <td>{row.utcMethod ?? row.reasonCode ?? '-'}</td>
+                        <td>
+                          {row.utcConfidence !== undefined
+                            ? row.utcConfidence.toFixed(2)
+                            : '-'}
+                        </td>
+                        <td>{row.tz ?? '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="intake-root">
+      <section className="intake-card" aria-label="Add photos">
+        <h1 className="intake-heading">☀ Add photos of your spot</h1>
+        <p className="intake-subcopy">
+          Pick sunny or shady photos from your camera roll, or take a new photo right here.
+        </p>
+
+        <div className="intake-actions">
+          <PhotoPicker
+            onFilesSelected={(files) => void handleFilesSelected(files)}
+            disabled={isBusy}
+          />
+          <button
+            type="button"
+            className="intake-btn intake-btn-sun"
+            disabled={isBusy}
+            onClick={() => setStep('camera')}
+          >
+            <span aria-hidden="true">📷</span>
+            <span>Take a photo</span>
+          </button>
+        </div>
+
+        <p className="intake-privacy-note">
+          {isBusy
+            ? 'Checking your photos on this device…'
+            : 'Your photos stay on this device and are never uploaded.'}
+        </p>
+      </section>
+    </div>
+  );
+}

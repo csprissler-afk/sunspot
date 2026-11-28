@@ -149,35 +149,58 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
     throw new Error(`Could not load pixels for ${item.record.fileName}.`);
   };
 
-  const prepareTapStep = async (allItems: readonly IntakePhotoItem[]) => {
+  const prepareTapStep = async (
+    allItems: readonly IntakePhotoItem[],
+    fallbackItems: readonly IntakePhotoItem[] = items,
+  ) => {
     if (allItems.length === 0) return;
     setIsBusy(true);
     setDecodeError(undefined);
     try {
       const nextEntries: TapPhotoEntry[] = [];
+      const validItems: IntakePhotoItem[] = [];
       const existingById = new Map(
         decodedEntries.map((e) => [e.photo.photoId, e]),
       );
+      let hadDecodeFailure = false;
+
       for (const item of allItems) {
         const cached = existingById.get(item.record.photoId);
         if (cached) {
           nextEntries.push(cached);
+          validItems.push(item);
         } else {
-          const image = await decodeSingleItem(item);
-          nextEntries.push({
-            photo: item.record,
-            previewUrl: item.previewUrl,
-            image,
-          });
+          try {
+            const image = await decodeSingleItem(item);
+            nextEntries.push({
+              photo: item.record,
+              previewUrl: item.previewUrl,
+              image,
+            });
+            validItems.push(item);
+          } catch {
+            hadDecodeFailure = true;
+          }
         }
       }
-      setDecodedEntries(nextEntries);
-      setStep('tap');
-    } catch (err) {
+
+      if (hadDecodeFailure) {
+        setDecodeError(
+          "We couldn't open one of those photos. Try picking the original photo from your camera roll or taking a new photo right here.",
+        );
+      }
+
+      if (nextEntries.length > 0 && (!hadDecodeFailure || nextEntries.length > decodedEntries.length)) {
+        setItems(validItems);
+        setDecodedEntries(nextEntries);
+        setStep('tap');
+      } else {
+        setItems([...fallbackItems]);
+      }
+    } catch {
+      setItems([...fallbackItems]);
       setDecodeError(
-        err instanceof Error
-          ? err.message
-          : 'Could not read one of the selected photos. Please try another JPEG or PNG photo.',
+        "We couldn't open one of those photos. Try picking the original photo from your camera roll or taking a new photo right here.",
       );
     } finally {
       setIsBusy(false);
@@ -320,7 +343,7 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
         setPendingQueue((prev) => [...prev, ...batch.pending]);
         setSubMode('confirm-tz');
       } else if (batch.accepted.length > 0) {
-        await prepareTapStep(mergedItems);
+        await prepareTapStep(mergedItems, items);
       }
     } finally {
       setIsBusy(false);
@@ -348,7 +371,7 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
     const mergedItems = [...items, enriched];
     setItems(mergedItems);
     setSubMode('none');
-    await prepareTapStep(mergedItems);
+    await prepareTapStep(mergedItems, items);
   };
 
   const handlePendingConfirm = async (confirmation: { offset?: string; tz?: string }) => {
@@ -421,9 +444,9 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
         });
       }
       setGeminiResults(nextGem);
-    } catch (err) {
+    } catch {
       setGeminiError(
-        err instanceof Error ? err.message : 'Gemini check could not complete.',
+        'The optional AI check did not go through. Check your API key and connection, or keep using the on-device result above.',
       );
     } finally {
       setGeminiBusy(false);
@@ -521,6 +544,11 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
   if (step === 'tap' && decodedEntries.length > 0) {
     return (
       <div className="analysis-root">
+        {decodeError && (
+          <p className="analysis-consent-box" style={{ margin: 0, fontWeight: 600 }} role="status">
+            ⚠ {decodeError}
+          </p>
+        )}
         {rejections.length > 0 && <RejectionList rejections={rejections} />}
         <SpotTapStep
           photos={decodedEntries}

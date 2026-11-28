@@ -3,6 +3,9 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFixtureSet } from '@src/intake/__fixtures__/generateFixtures';
+import { createEmptyHorizonMask } from './maskUpdater';
+import { buildSeasonViewModel } from './seasonPresenter';
+import { SunResultCard } from './components/SunResultCard';
 import { SunSpotFlow } from './components/SunSpotFlow';
 import type { RgbImageData } from './types';
 
@@ -244,6 +247,148 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     await act(async () => {
       zeroRoot.unmount();
     });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('displays plain uncertainty wording instead of "No direct sun" when directSunH is uncertain and intervals is empty', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+      true;
+
+    const spot = {
+      id: 'picton-test',
+      lat: 44.0084,
+      lon: -77.1406,
+      elevM: 80,
+      tz: 'America/Toronto',
+      heightAboveGroundM: 0,
+    };
+
+    // Unnarrowed [0, 90] mask -> intervals = [], directSunH = [0.0, 15.4]
+    const emptyMask = createEmptyHorizonMask(spot.id, 'on');
+    const uncertainVm = buildSeasonViewModel(spot, emptyMask, emptyMask, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+    });
+    expect(uncertainVm.day.intervals).toHaveLength(0);
+    expect(uncertainVm.day.directSunH[1]).toBeGreaterThan(0);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        createElement(SunResultCard, {
+          viewModel: uncertainVm,
+          analyzedPhotos: [],
+          leafConfig: { mode: 'pec-default' },
+          selectedDate: '2026-06-21',
+          heightAboveGroundM: 0,
+          onChangeDate: () => {},
+          onChangeLeafConfig: () => {},
+          onChangeHeightM: () => {},
+          onRunGemini: async () => {},
+          geminiBusy: false,
+          onAddMorePhotos: () => {},
+          onAdjustSpotTap: () => {},
+          onStartOver: () => {},
+        }),
+      );
+    });
+
+    expect(container.textContent).not.toContain(
+      'No direct sun reaches the spot on this date.',
+    );
+    expect(container.textContent).toContain(
+      "Exact sun arrival and departure times aren't narrowed down yet",
+    );
+
+    // Confirmed full shade all day -> intervals = [], directSunH = [0, 0]
+    const fullShadeMask = createEmptyHorizonMask(spot.id, 'on');
+    fullShadeMask.lo.fill(89);
+    fullShadeMask.hi.fill(90);
+    const shadeVm = buildSeasonViewModel(spot, fullShadeMask, fullShadeMask, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+    });
+    expect(shadeVm.day.intervals).toHaveLength(0);
+    expect(shadeVm.day.directSunH[1]).toBe(0);
+
+    await act(async () => {
+      root.render(
+        createElement(SunResultCard, {
+          viewModel: shadeVm,
+          analyzedPhotos: [],
+          leafConfig: { mode: 'pec-default' },
+          selectedDate: '2026-06-21',
+          heightAboveGroundM: 0,
+          onChangeDate: () => {},
+          onChangeLeafConfig: () => {},
+          onChangeHeightM: () => {},
+          onRunGemini: async () => {},
+          geminiBusy: false,
+          onAddMorePhotos: () => {},
+          onAdjustSpotTap: () => {},
+          onStartOver: () => {},
+        }),
+      );
+    });
+
+    expect(container.textContent).toContain(
+      'No direct sun reaches the spot on this date.',
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('shows an actionable plain error instead of raw browser decode text when a photo fails to decode', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+      true;
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((_blob: Blob) => 'blob:mock-preview'),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    const decodePhoto = vi.fn(async () => {
+      throw new Error('The source image could not be decoded.');
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(createElement(SunSpotFlow, { decodePhoto }));
+    });
+
+    const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    const f1 = loadFileFixture('01_picton_summer_offset.jpg', 'image/jpeg');
+    Object.defineProperty(fileInput!, 'files', {
+      configurable: true,
+      value: [f1],
+    });
+
+    await act(async () => {
+      fileInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    expect(container.textContent).not.toContain('The source image could not be decoded.');
+    expect(container.textContent).toContain("We couldn't open one of those photos.");
+    expect(container.textContent).toContain('Try picking the original photo');
 
     await act(async () => {
       root.unmount();

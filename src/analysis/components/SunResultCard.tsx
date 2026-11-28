@@ -59,17 +59,27 @@ function getCategoryBadge(category: SeasonViewModel['overallCategory']) {
 
 function formatDayIntervalsPlain(
   intervals: ReadonlyArray<{ start: string; end: string }>,
+  directSunH: readonly [number, number],
+  dayHasUncertainty: boolean,
   tzLabel: string,
 ): string {
   if (intervals.length === 0) {
-    return 'No direct sun reaches the spot on this date.';
+    if (directSunH[1] <= 0) {
+      return 'No direct sun reaches the spot on this date.';
+    }
+    return "Exact sun arrival and departure times aren't narrowed down yet — add a few more photos at different times of day to pin them down.";
   }
   if (intervals.length === 1) {
     const only = intervals[0]!;
+    if (dayHasUncertainty) {
+      return `Confirmed direct sun around ${only.start}–${only.end} (${tzLabel}) — add photos at other times to pin down arrival and departure.`;
+    }
     return `Sun arrives ${only.start} · leaves ${only.end} (${tzLabel})`;
   }
   const joined = intervals.map((i) => `${i.start}–${i.end}`).join(', ');
-  return `Direct sun windows: ${joined} (${tzLabel})`;
+  return dayHasUncertainty
+    ? `Confirmed direct sun windows: ${joined} (${tzLabel}) — other hours still need photos`
+    : `Direct sun windows: ${joined} (${tzLabel})`;
 }
 
 /**
@@ -231,7 +241,12 @@ export function SunResultCard({
           {formatHoursRange(day.directSunH, viewModel.dayHasUncertainty)} direct sun
         </p>
         <p style={{ margin: '0.2rem 0 0.65rem', fontWeight: 600 }}>
-          {formatDayIntervalsPlain(day.intervals, tzLabel)}
+          {formatDayIntervalsPlain(
+            day.intervals,
+            day.directSunH,
+            viewModel.dayHasUncertainty,
+            tzLabel,
+          )}
         </p>
 
         <div className="analysis-metric-grid">

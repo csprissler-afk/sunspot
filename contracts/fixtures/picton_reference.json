@@ -1,0 +1,195 @@
+{
+  "source": "pvlib 0.16.1 (NREL SPA solar position; Ineichen clear-sky, default Linke turbidity climatology)",
+  "site": {
+    "name": "Picton, ON",
+    "lat": 44.0084,
+    "lon": -77.1406,
+    "elevation_m": 80,
+    "tz": "America/Toronto"
+  },
+  "tolerances": {
+    "elevation_deg": 0.05,
+    "azimuth_deg": 0.1,
+    "irradiance_pct": 5,
+    "sunrise_sunset_min": 1
+  },
+  "solar_position": [
+    {
+      "local_time": "2026-03-20T09:00:00-04:00",
+      "utc": "2026-03-20T13:00:00+00:00",
+      "apparent_elevation_deg": 18.407,
+      "azimuth_deg": 108.743,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 262.4,
+        "dni": 658.6,
+        "dhi": 54.4
+      }
+    },
+    {
+      "local_time": "2026-03-20T13:16:00-04:00",
+      "utc": "2026-03-20T17:16:00+00:00",
+      "apparent_elevation_deg": 46.047,
+      "azimuth_deg": 180.024,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 734.9,
+        "dni": 895.3,
+        "dhi": 90.4
+      }
+    },
+    {
+      "local_time": "2026-06-21T06:00:00-04:00",
+      "utc": "2026-06-21T10:00:00+00:00",
+      "apparent_elevation_deg": 4.584,
+      "azimuth_deg": 61.305,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 19.2,
+        "dni": 85.3,
+        "dhi": 12.4
+      }
+    },
+    {
+      "local_time": "2026-06-21T10:00:00-04:00",
+      "utc": "2026-06-21T14:00:00+00:00",
+      "apparent_elevation_deg": 46.178,
+      "azimuth_deg": 101.979,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 683.4,
+        "dni": 795.6,
+        "dhi": 109.5
+      }
+    },
+    {
+      "local_time": "2026-06-21T13:10:00-04:00",
+      "utc": "2026-06-21T17:10:00+00:00",
+      "apparent_elevation_deg": 69.434,
+      "azimuth_deg": 179.721,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 927.6,
+        "dni": 855.9,
+        "dhi": 126.2
+      }
+    },
+    {
+      "local_time": "2026-06-21T18:30:00-04:00",
+      "utc": "2026-06-21T22:30:00+00:00",
+      "apparent_elevation_deg": 23.132,
+      "azimuth_deg": 280.909,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 316.3,
+        "dni": 610.4,
+        "dhi": 76.5
+      }
+    },
+    {
+      "local_time": "2026-08-15T15:00:00-04:00",
+      "utc": "2026-08-15T19:00:00+00:00",
+      "apparent_elevation_deg": 52.197,
+      "azimuth_deg": 225.454,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 768.0,
+        "dni": 827.1,
+        "dhi": 114.6
+      }
+    },
+    {
+      "local_time": "2026-09-22T16:00:00-04:00",
+      "utc": "2026-09-22T20:00:00+00:00",
+      "apparent_elevation_deg": 30.821,
+      "azimuth_deg": 234.981,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 473.4,
+        "dni": 766.4,
+        "dhi": 80.7
+      }
+    },
+    {
+      "local_time": "2026-10-15T11:00:00-04:00",
+      "utc": "2026-10-15T15:00:00+00:00",
+      "apparent_elevation_deg": 31.332,
+      "azimuth_deg": 146.393,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 494.2,
+        "dni": 801.5,
+        "dhi": 77.4
+      }
+    },
+    {
+      "local_time": "2026-12-21T12:07:00-05:00",
+      "utc": "2026-12-21T17:07:00+00:00",
+      "apparent_elevation_deg": 22.592,
+      "azimuth_deg": 180.066,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 359.8,
+        "dni": 796.6,
+        "dhi": 53.8
+      }
+    },
+    {
+      "local_time": "2026-12-21T15:30:00-05:00",
+      "utc": "2026-12-21T20:30:00+00:00",
+      "apparent_elevation_deg": 8.196,
+      "azimuth_deg": 225.902,
+      "clearsky_ineichen_W_m2": {
+        "ghi": 86.3,
+        "dni": 431.8,
+        "dhi": 24.8
+      }
+    }
+  ],
+  "daily": [
+    {
+      "date": "2026-06-21",
+      "sunrise": "05:28",
+      "sunset": "20:53",
+      "solar_noon": "13:10",
+      "max_elevation_deg": 69.43,
+      "clear_day_ghi_kWh_m2": 8.12
+    },
+    {
+      "date": "2026-09-22",
+      "sunrise": "06:58",
+      "sunset": "19:04",
+      "solar_noon": "13:01",
+      "max_elevation_deg": 46.12,
+      "clear_day_ghi_kWh_m2": 5.07
+    },
+    {
+      "date": "2026-12-21",
+      "sunrise": "07:42",
+      "sunset": "16:31",
+      "solar_noon": "12:07",
+      "max_elevation_deg": 22.59,
+      "clear_day_ghi_kWh_m2": 1.85
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "7 m house wall, infinite, 8 m due WEST of spot",
+      "mask": "atan(7*cos(A-270)/8) for |A-270|<90 else 0",
+      "expect": {
+        "2026-06-21": {
+          "direct_sun_h": 11.37,
+          "sun_leaves": "16:50"
+        },
+        "2026-09-22": {
+          "direct_sun_h": 8.7,
+          "sun_leaves": "15:40"
+        }
+      },
+      "svf": 0.876
+    },
+    {
+      "name": "10 m treeline, infinite, 8 m due SOUTH of spot",
+      "mask": "atan(10*cos(A-180)/8) for |A-180|<90 else 0",
+      "expect": {
+        "2026-06-21": {
+          "direct_sun_h": 15.43
+        },
+        "2026-09-22": {
+          "direct_sun_h": 0.52
+        }
+      },
+      "svf": 0.812
+    }
+  ]
+}

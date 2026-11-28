@@ -10,8 +10,6 @@ tools:
   - write_file
   - edit_file
   - run_command
-  - invoke_subagent
-  - send_message
 ---
 
 You build `/src/intake` (TypeScript, PWA).

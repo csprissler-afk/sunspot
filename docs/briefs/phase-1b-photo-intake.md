@@ -25,7 +25,8 @@ Build the on-device photo intake module and PWA UI components in `/src/intake` (
    - Return `PhotoRejection` with one plain-language sentence telling the user what to do next and zero technical jargon (never mention "EXIF").
 4. **Candidate Spot Grouping**
    - Group accepted `PhotoRecord[]` into `SpotCandidateGroup[]` (within 15 m haversine distance and compatible heading, degrading cleanly when heading is absent).
-5. **PWA Capture & Picker UI Components (exported from `/src/intake`)**
+5. **PWA Capture & Picker UI Components (exported from `/src/intake`, using React)**
+   - Add React (`react`, `react-dom`, `@types/react`, `@types/react-dom`, `@vitejs/plugin-react` as needed — Phase 1b only; `/src/engine` remains framework-free) and document exact dependency sizes in your Implementation Plan.
    - In-app camera (`getUserMedia`) with a semi-transparent "ghost" overlay of the previous photo for the same spot to line up repeat shots.
    - Multi-select album picker (`<input type="file" multiple accept="image/*,.heic,.heif">`) supporting single upload and batch selection.
    - Accessible UI: Okabe-Ito palette, tap targets ≥ 44 px, contrast ≥ 4.5:1, one ask per screen, no jargon.

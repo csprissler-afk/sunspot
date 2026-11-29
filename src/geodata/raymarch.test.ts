@@ -1,0 +1,329 @@
+import { describe, expect, it } from 'vitest';
+import type { Spot } from '../../contracts/types.ts';
+import { evaluateDay } from '../engine/index.ts';
+import { enuToEpsg3979 } from './crs.ts';
+import { analyzeSurface, maskFromSurface } from './raymarch.ts';
+import type { SurfaceGrid } from './types.ts';
+
+function makeEnuGrid(
+  halfSpanM: number,
+  cellSizeM: number,
+  anchorLat: number,
+  anchorLon: number,
+  fillFn: (eastM: number, northM: number) => number,
+): SurfaceGrid {
+  const width = Math.round((2 * halfSpanM) / cellSizeM) + 1;
+  const height = width;
+  const data = new Float32Array(width * height);
+  const originXM = -halfSpanM;
+  const originYM = halfSpanM;
+  for (let r = 0; r < height; r++) {
+    const n = originYM - r * cellSizeM;
+    for (let c = 0; c < width; c++) {
+      const e = originXM + c * cellSizeM;
+      data[r * width + c] = fillFn(e, n);
+    }
+  }
+  return {
+    width,
+    height,
+    cellSizeM,
+    originXM,
+    originYM,
+    anchorLat,
+    anchorLon,
+    crs: 'local-enu',
+    data,
+    datasetId: 'synthetic-test',
+  };
+}
+
+const PICTON_SPOT: Spot = {
+  id: 'synthetic-picton',
+  lat: 44.0084,
+  lon: -77.1406,
+  elevM: 80,
+  tz: 'America/Toronto',
+  heightAboveGroundM: 0,
+};
+
+describe('raymarch (maskFromSurface & analyzeSurface)', () => {
+  it('returns 0° flat horizon across all 360 bins on flat ground', () => {
+    const dsm = makeEnuGrid(120, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 100);
+    const dtm = makeEnuGrid(120, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 100);
+
+    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 100,
+      terrainRadiusM: 100,
+    });
+
+    expect(res.observations).toHaveLength(360);
+    for (let az = 0; az < 360; az++) {
+      expect(res.bins[az]!.combinedElDeg).toBe(0);
+      expect(res.bins[az]!.terrainElDeg).toBe(0);
+      expect(res.bins[az]!.loDeg).toBe(0);
+      expect(res.bins[az]!.hiDeg).toBe(0);
+      expect(res.observations[az]!.kind).toBe('geodata');
+      expect(res.observations[az]!.leaf).toBe('unknown');
+    }
+  });
+
+  it('computes exact atan(H / d) for known wall & hEyeM geometry and matches Picton west-wall timing', () => {
+    // 7 m tall infinite-ish wall 8 m due West (east <= -8 m) + 10 m wall 8 m due South
+    const dsm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e <= -8 && Math.abs(n) <= 80) return 87;
+      if (n <= -8 && Math.abs(e) <= 80 && e > -8) return 90;
+      return 80;
+    });
+    const dtm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+
+    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 100,
+      terrainRadiusM: 100,
+      spotErrorM: 0,
+      pixelSizeM: 0,
+      dsmVerticalErrorM: 0,
+    });
+
+    const expectedWest = (Math.atan2(7, 8) * 180) / Math.PI; // 41.186°
+    const expectedSouth = (Math.atan2(10, 8) * 180) / Math.PI; // 51.340°
+    expect(res.bins[270]!.combinedElDeg).toBeCloseTo(expectedWest, 0);
+    expect(res.bins[180]!.combinedElDeg).toBeCloseTo(expectedSouth, 0);
+    expect(res.bins[90]!.combinedElDeg).toBe(0);
+
+    // Raising eye height by 1.5 m lowers south-wall angle to atan((10 - 1.5) / 8)
+    const obsElevated = maskFromSurface(PICTON_SPOT, dsm, dtm, 100, 1.5, {
+      terrainRadiusM: 100,
+      spotErrorM: 0,
+      pixelSizeM: 0,
+      dsmVerticalErrorM: 0,
+    });
+    const expectedSouthEye = (Math.atan2(8.5, 8) * 180) / Math.PI; // 46.736°
+    expect(obsElevated[180]!.maskElDeg).toBeCloseTo(expectedSouthEye, 0);
+
+    // Cross-check 7 m West wall scenario in engine evaluateDay (Jun 21 sunset behind west wall ~16:50)
+    const westOnlyDsm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e) =>
+      e <= -8 ? 87 : 80,
+    );
+    const westRes = analyzeSurface(PICTON_SPOT, westOnlyDsm, dtm, {
+      radiusM: 100,
+      terrainRadiusM: 100,
+      spotErrorM: 0,
+      pixelSizeM: 1,
+      dsmVerticalErrorM: 0,
+    });
+    const minSunMask = {
+      ...westRes.combinedMask,
+      lo: westRes.combinedMask.hi.slice(),
+      hi: westRes.combinedMask.hi.slice(),
+    };
+    const maxSunMask = {
+      ...westRes.combinedMask,
+      lo: westRes.combinedMask.lo.slice(),
+      hi: westRes.combinedMask.lo.slice(),
+    };
+    const earliestEnd = evaluateDay('2026-06-21', PICTON_SPOT, minSunMask).intervals[0]!.end;
+    const latestEnd = evaluateDay('2026-06-21', PICTON_SPOT, maxSunMask).intervals[0]!.end;
+    expect(earliestEnd <= '16:50' && latestEnd >= '16:50').toBe(true);
+  });
+
+  it('corrects the ~16.14° EPSG:3979 grid convergence when ray-marching native EPSG:3979 grids', () => {
+    const anchorLat = 44.05;
+    const anchorLon = -77.08;
+    const spot: Spot = {
+      id: 'pec-3979',
+      lat: anchorLat,
+      lon: anchorLon,
+      elevM: 100,
+      tz: 'America/Toronto',
+      heightAboveGroundM: 0,
+    };
+
+    const centerEpsg = enuToEpsg3979(0, 0, anchorLat, anchorLon);
+    // Place three isolated towers in true-north ENU, mapped into EPSG:3979 grid coordinates:
+    // - True North (az 0°): 20 m tall at 20 m -> 45.0°
+    // - True East (az 90°): 15 m tall at 30 m -> 26.57°
+    // - True South (az 180°): 12 m tall at 24 m -> 26.57°
+    const towers = [
+      { az: 0, dist: 20, h: 20 },
+      { az: 90, dist: 30, h: 15 },
+      { az: 180, dist: 24, h: 12 },
+    ].map((t) => {
+      const rad = (t.az * Math.PI) / 180;
+      const p = enuToEpsg3979(
+        t.dist * Math.sin(rad),
+        t.dist * Math.cos(rad),
+        anchorLat,
+        anchorLon,
+      );
+      return { ...t, xM: p.xM, yM: p.yM };
+    });
+
+    const halfM = 80;
+    const width = 161;
+    const height = 161;
+    const originXM = Math.round(centerEpsg.xM) - halfM;
+    const originYM = Math.round(centerEpsg.yM) + halfM;
+    const dsmData = new Float32Array(width * height).fill(100);
+    const dtmData = new Float32Array(width * height).fill(100);
+
+    for (let r = 0; r < height; r++) {
+      const y = originYM - r;
+      for (let c = 0; c < width; c++) {
+        const x = originXM + c;
+        for (const tw of towers) {
+          if (Math.hypot(x - tw.xM, y - tw.yM) <= 1.6) {
+            dsmData[r * width + c] = 100 + tw.h;
+          }
+        }
+      }
+    }
+
+    const dsm3979: SurfaceGrid = {
+      width,
+      height,
+      cellSizeM: 1,
+      originXM,
+      originYM,
+      anchorLat,
+      anchorLon,
+      crs: 'epsg3979',
+      data: dsmData,
+    };
+    const dtm3979: SurfaceGrid = {
+      width,
+      height,
+      cellSizeM: 1,
+      originXM,
+      originYM,
+      anchorLat,
+      anchorLon,
+      crs: 'epsg3979',
+      data: dtmData,
+    };
+
+    const obs = maskFromSurface(spot, dsm3979, dtm3979, 70, 0, {
+      terrainRadiusM: 70,
+      spotErrorM: 0,
+      pixelSizeM: 0,
+      dsmVerticalErrorM: 0,
+    });
+
+    // Must peak at True North (0°), True East (90°), True South (180°) — NOT shifted by ±16.14°
+    expect(obs[0]!.maskElDeg!).toBeGreaterThan(40);
+    expect(obs[16]!.maskElDeg!).toBeLessThan(2);
+    expect(obs[344]!.maskElDeg!).toBeLessThan(2);
+
+    expect(obs[90]!.maskElDeg!).toBeGreaterThan(22);
+    expect(obs[74]!.maskElDeg!).toBeLessThan(2);
+    expect(obs[106]!.maskElDeg!).toBeLessThan(2);
+
+    expect(obs[180]!.maskElDeg!).toBeGreaterThan(22);
+    expect(obs[164]!.maskElDeg!).toBeLessThan(2);
+  });
+
+  it('merges Zone 1 (1 m DSM 100 m) + Zone 2 (2 m mosaic DSM 2 km) and separates DTM-only terrain', () => {
+    // Zone 1 (100 m): 12 m tree at 25 m due North (atan(12/25) = 25.64°)
+    const dsm1m = makeEnuGrid(110, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      Math.hypot(e, n - 25) <= 2 ? 92 : 80,
+    );
+    const dtm1m = makeEnuGrid(110, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+
+    // Zone 2 (2 km @ 20 m cells for fast synthetic test):
+    // - 30 m treeline at 300 m due East in farDsm only -> atan(30/300) = 5.71°
+    // - 70 m bluff at 1500 m due South in BOTH farDsm and farDtm -> atan(70/1500) = 2.67°
+    const farDsm = makeEnuGrid(1700, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= 290 && e <= 330 && Math.abs(n) <= 80) return 110;
+      if (n <= -1480 && n >= -1600 && Math.abs(e) <= 300) return 150;
+      return 80;
+    });
+    const farDtm = makeEnuGrid(1700, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (n <= -1480 && n >= -1600 && Math.abs(e) <= 300) return 150;
+      return 80;
+    });
+
+    const res = analyzeSurface(PICTON_SPOT, dsm1m, dtm1m, {
+      radiusM: 100,
+      terrainRadiusM: 1650,
+      farDsm,
+      farDtm,
+      dtmStepM: 10,
+      spotErrorM: 2,
+      pixelSizeM: 1,
+    });
+
+    // North: dominated by Zone 1 1 m DSM tree (r=2m centered at 25m -> front edge 23m, atan(12/23)=27.55°), terrain-only is 0°
+    expect(res.bins[0]!.combinedElDeg).toBeCloseTo(27.55, 0);
+    expect(res.bins[0]!.dominantZone).toBe('dsm-100m');
+    expect(res.bins[0]!.terrainElDeg).toBe(0);
+
+    // East: dominated by Zone 2 2 m mosaic DSM (~5.7°), terrain-only is 0°
+    expect(res.bins[90]!.combinedElDeg).toBeCloseTo(5.7, 0);
+    expect(res.bins[90]!.dominantZone).toBe('dsm-2km');
+    expect(res.bins[90]!.terrainElDeg).toBe(0);
+
+    // South: distant bluff captured in BOTH combined and terrain-only DTM (~2.5-2.7°)
+    expect(res.bins[180]!.combinedElDeg).toBeGreaterThan(2.3);
+    expect(res.bins[180]!.combinedElDeg).toBeLessThan(3.0);
+    expect(res.bins[180]!.terrainElDeg).toBeGreaterThan(2.3);
+    expect(res.bins[180]!.terrainElDeg).toBeLessThan(3.0);
+
+    // Canopy histogram within 100 m should detect the northern woody pixels
+    expect(res.canopySummary.maxM).toBeCloseTo(12, 0);
+    expect(res.canopySummary.woodyFractionPct).toBeGreaterThan(0);
+    const totalCount = res.canopySummary.bins.reduce((acc, b) => acc + b.count, 0);
+    expect(totalCount).toBe(res.canopySummary.sampleCount);
+  });
+
+  it('propagates 1 m pixel + ±2 m spot error wider for close obstacles than distant bluffs', () => {
+    // 10 m wall at 8 m due South; 70 m bluff at 1500 m due West
+    const dsm1m = makeEnuGrid(110, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      n <= -8 && Math.abs(e) <= 50 ? 90 : 80,
+    );
+    const dtm1m = makeEnuGrid(110, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+    const farDsm = makeEnuGrid(1700, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      e <= -1480 && e >= -1600 && Math.abs(n) <= 250 ? 150 : 80,
+    );
+    const farDtm = farDsm;
+
+    const res = analyzeSurface(PICTON_SPOT, dsm1m, dtm1m, {
+      radiusM: 100,
+      terrainRadiusM: 1650,
+      farDsm,
+      farDtm,
+      dtmStepM: 10,
+      spotErrorM: 2,
+      pixelSizeM: 1,
+    });
+
+    const closeWidth = res.bins[180]!.hiDeg - res.bins[180]!.loDeg;
+    const farWidth = res.bins[270]!.hiDeg - res.bins[270]!.loDeg;
+    expect(closeWidth).toBeGreaterThan(10); // ~atan(10/10) vs ~atan(10/6)
+    expect(farWidth).toBeLessThan(0.5);
+    expect(res.bins[180]!.loDeg).toBeLessThanOrEqual(res.bins[180]!.combinedElDeg);
+    expect(res.bins[180]!.hiDeg).toBeGreaterThanOrEqual(res.bins[180]!.combinedElDeg);
+    expect(res.observations[180]!.confidence).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('tags leaf: "unknown" by default and keeps growth/crown assumptions isolated', () => {
+    const dsm = makeEnuGrid(50, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      n <= -15 && Math.abs(e) <= 20 ? 90 : 80,
+    );
+    const dtm = makeEnuGrid(50, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+
+    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 40,
+      terrainRadiusM: 40,
+      assumptions: {
+        assumedLeafOnCrownExtraM: 1.0,
+        assumedGrowthSince2022M: 1.5,
+      },
+    });
+
+    expect(res.assumptions.leafState).toBe('unknown');
+    expect(res.observations[180]!.leaf).toBe('unknown');
+    expect(res.assumedLeafOnMask).toBeDefined();
+    expect(res.assumedLeafOnMask!.assumptionsApplied).toBe(true);
+    expect(res.assumedLeafOnMask!.hi[180]!).toBeGreaterThan(res.combinedMask.hi[180]!);
+  });
+});

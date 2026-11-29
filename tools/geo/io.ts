@@ -1,0 +1,161 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Spot } from '../../contracts/types.ts';
+import type { GroundTruthEntry, SurfaceGrid } from '../../src/geodata/types.ts';
+
+export const WORKSPACE_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../..',
+);
+
+export const DATA_DIR = path.join(WORKSPACE_ROOT, 'data');
+export const GEODATA_DIR = path.join(DATA_DIR, 'geodata');
+export const CLIPS_DIR = path.join(GEODATA_DIR, 'clips');
+export const REPORTS_DIR = path.join(GEODATA_DIR, 'reports');
+export const TEST_SPOTS_PATH = path.join(DATA_DIR, 'test-spots.json');
+export const GROUND_TRUTH_PATH = path.join(DATA_DIR, 'ground-truth.json');
+
+export type RawTestSpotsFile = {
+  notes?: string;
+  tz?: string;
+  spots: Array<{
+    id: string;
+    label?: string;
+    lat: number;
+    lon: number;
+    elevM?: number;
+    tz?: string;
+    heightAboveGroundM?: number;
+  }>;
+};
+
+export type LoadedSpot = Spot & { label: string };
+
+/** Loads private test spots from gitignored `data/test-spots.json`. */
+export function loadTestSpots(filePath = TEST_SPOTS_PATH): LoadedSpot[] {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(
+      `Missing ${filePath}. Ensure gitignored data/test-spots.json is present.`,
+    );
+  }
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RawTestSpotsFile;
+  const defaultTz = raw.tz ?? 'America/Toronto';
+  if (!Array.isArray(raw.spots) || raw.spots.length === 0) {
+    throw new Error(`No spots found in ${filePath}.`);
+  }
+  return raw.spots.map((s) => ({
+    id: s.id,
+    label: s.label ?? s.id,
+    lat: s.lat,
+    lon: s.lon,
+    elevM: s.elevM,
+    tz: s.tz ?? defaultTz,
+    heightAboveGroundM: s.heightAboveGroundM ?? 0,
+  }));
+}
+
+export type ClipMeta = Omit<SurfaceGrid, 'data'> & {
+  clipName: string;
+  sourceUrl: string;
+  fetchedAtUtc: string;
+  epsgWindow: [number, number, number, number];
+};
+
+/** Writes a `SurfaceGrid` to `data/geodata/clips/<clipName>.meta.json` + `.f32`. */
+export function writeSurfaceClip(
+  clipName: string,
+  grid: SurfaceGrid,
+  extra: { sourceUrl: string; epsgWindow: [number, number, number, number] },
+  dir = CLIPS_DIR,
+): { metaPath: string; binPath: string } {
+  fs.mkdirSync(dir, { recursive: true });
+  const metaPath = path.join(dir, `${clipName}.meta.json`);
+  const binPath = path.join(dir, `${clipName}.f32`);
+
+  const f32 =
+    grid.data instanceof Float32Array ? grid.data : Float32Array.from(grid.data);
+  const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+
+  const meta: ClipMeta = {
+    clipName,
+    width: grid.width,
+    height: grid.height,
+    cellSizeM: grid.cellSizeM,
+    originXM: grid.originXM,
+    originYM: grid.originYM,
+    anchorLat: grid.anchorLat,
+    anchorLon: grid.anchorLon,
+    crs: grid.crs,
+    nodataValue: grid.nodataValue,
+    datasetId: grid.datasetId,
+    sourceUrl: extra.sourceUrl,
+    fetchedAtUtc: new Date().toISOString(),
+    epsgWindow: extra.epsgWindow,
+  };
+
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  fs.writeFileSync(binPath, buf);
+  return { metaPath, binPath };
+}
+
+/** Reads a `SurfaceGrid` clip from `data/geodata/clips/<clipName>.{meta.json,f32}`. */
+export function readSurfaceClip(clipName: string, dir = CLIPS_DIR): SurfaceGrid {
+  const metaPath = path.join(dir, `${clipName}.meta.json`);
+  const binPath = path.join(dir, `${clipName}.f32`);
+  if (!fs.existsSync(metaPath) || !fs.existsSync(binPath)) {
+    throw new Error(
+      `Missing surface clip "${clipName}" in ${dir}. Run "node tools/geo/fetchClips.ts" first.`,
+    );
+  }
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ClipMeta;
+  const raw = fs.readFileSync(binPath);
+  const expectedBytes = meta.width * meta.height * 4;
+  if (raw.byteLength !== expectedBytes) {
+    throw new Error(
+      `Corrupt clip "${clipName}": expected ${expectedBytes} bytes, got ${raw.byteLength}.`,
+    );
+  }
+  const copy = new Uint8Array(raw.byteLength);
+  copy.set(raw);
+  const data = new Float32Array(copy.buffer);
+  return {
+    width: meta.width,
+    height: meta.height,
+    cellSizeM: meta.cellSizeM,
+    originXM: meta.originXM,
+    originYM: meta.originYM,
+    anchorLat: meta.anchorLat,
+    anchorLon: meta.anchorLon,
+    crs: meta.crs,
+    nodataValue: meta.nodataValue,
+    datasetId: meta.datasetId,
+    data,
+  };
+}
+
+export type GroundTruthFile = {
+  notes?: string;
+  entries: GroundTruthEntry[];
+};
+
+export function loadGroundTruthEntries(filePath = GROUND_TRUTH_PATH): GroundTruthEntry[] {
+  if (!fs.existsSync(filePath)) return [];
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
+    | GroundTruthFile
+    | GroundTruthEntry[];
+  if (Array.isArray(parsed)) return parsed;
+  return Array.isArray(parsed.entries) ? parsed.entries : [];
+}
+
+export function saveGroundTruthEntries(
+  entries: readonly GroundTruthEntry[],
+  filePath = GROUND_TRUTH_PATH,
+): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const payload: GroundTruthFile = {
+    notes: 'Private observed clear-day sun arrival/departure logs (gitignored).',
+    entries: [...entries],
+  };
+  fs.writeFileSync(filePath, JSON.stringify(payload, null, 2));
+}

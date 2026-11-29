@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   formatHoursRange,
+  formatMissingTimesPlain,
   getTimezoneShortLabel,
 } from '../seasonPresenter';
 import type {
@@ -57,35 +58,69 @@ function getCategoryBadge(category: SeasonViewModel['overallCategory']) {
   }
 }
 
+function formatDayHeadline(viewModel: SeasonViewModel): string {
+  const [minH, maxH] = viewModel.day.directSunH;
+  if (maxH <= 0.01) {
+    return '0.0 h direct sun';
+  }
+  if (viewModel.isDayTooUncertain) {
+    return `Not enough photos yet: between ${minH.toFixed(1)} and ${maxH.toFixed(1)} h`;
+  }
+  if (viewModel.dayRangeWidthH > 0.01) {
+    return `Between ${minH.toFixed(1)} and ${maxH.toFixed(1)} h of direct sun`;
+  }
+  return `${maxH.toFixed(1)} h direct sun`;
+}
+
 function formatDayIntervalsPlain(
-  intervals: ReadonlyArray<{ start: string; end: string }>,
-  directSunH: readonly [number, number],
-  dayHasUncertainty: boolean,
+  viewModel: SeasonViewModel,
   tzLabel: string,
 ): string {
-  if (intervals.length === 0) {
-    if (directSunH[1] <= 0) {
-      return 'No direct sun reaches the spot on this date.';
-    }
-    return "Exact sun arrival and departure times aren't narrowed down yet — add a few more photos at different times of day to pin them down.";
+  const { day, dayRangeWidthH, isDayTooUncertain, missingPhotoTimes } = viewModel;
+  const [, maxH] = day.directSunH;
+
+  if (maxH <= 0.01) {
+    return 'No direct sun reaches the spot on this date.';
   }
-  if (intervals.length === 1) {
-    const only = intervals[0]!;
-    if (dayHasUncertainty) {
-      return `Confirmed direct sun around ${only.start}–${only.end} (${tzLabel}) — add photos at other times to pin down arrival and departure.`;
+  if (isDayTooUncertain) {
+    return `Add a photo taken ${formatMissingTimesPlain(missingPhotoTimes)}.`;
+  }
+  if (dayRangeWidthH > 0.01) {
+    if (day.intervals.length === 0) {
+      return 'Direct sun could arrive and leave within the uncertain bands shown below.';
     }
+    if (day.intervals.length === 1) {
+      const only = day.intervals[0]!;
+      return `Confirmed sun ${only.start}–${only.end} (${tzLabel}), with uncertain edges shown below.`;
+    }
+    const joined = day.intervals.map((i) => `${i.start}–${i.end}`).join(', ');
+    return `Confirmed sun windows ${joined} (${tzLabel}), with uncertain edges shown below.`;
+  }
+
+  // Fully narrowed (dayRangeWidthH <= 0.01)
+  if (day.intervals.length === 1) {
+    const only = day.intervals[0]!;
     return `Sun arrives ${only.start} · leaves ${only.end} (${tzLabel})`;
   }
-  const joined = intervals.map((i) => `${i.start}–${i.end}`).join(', ');
-  return dayHasUncertainty
-    ? `Confirmed direct sun windows: ${joined} (${tzLabel}) — other hours still need photos`
-    : `Direct sun windows: ${joined} (${tzLabel})`;
+  const joined = day.intervals.map((i) => `${i.start}–${i.end}`).join(', ');
+  return `Direct sun windows: ${joined} (${tzLabel})`;
+}
+
+function formatRangeDecimal(lo: number, hi: number, decimals = 1): string {
+  const a = Math.min(lo, hi).toFixed(decimals);
+  const b = Math.max(lo, hi).toFixed(decimals);
+  return a === b ? b : `${a}–${b}`;
+}
+
+function formatRangeInt(lo: number, hi: number): string {
+  const a = Math.round(Math.min(lo, hi));
+  const b = Math.round(Math.max(lo, hi));
+  return a === b ? String(b) : `${a}–${b}`;
 }
 
 /**
  * Screen 3: Season-first Result Card answering "Can I plant a full-sun plant here?",
- * labeling both Clear day (max) and Typical day (est.), with Okabe–Ito greyscale-safe chart
- * and technical details tucked cleanly behind `Details`.
+ * keeping every figure tied strictly to the current HorizonMask state.
  */
 export function SunResultCard({
   viewModel,
@@ -122,7 +157,8 @@ export function SunResultCard({
 
   const badge = getCategoryBadge(viewModel.overallCategory);
   const tzLabel = getTimezoneShortLabel(selectedDate, viewModel.spot.tz);
-  const { season, day, coverage } = viewModel;
+  const { season, day, dayMin, dayMax, coverage } = viewModel;
+  const isDayExact = viewModel.dayRangeWidthH <= 0.01;
 
   return (
     <section className="analysis-card" aria-label="Sun results">
@@ -181,10 +217,12 @@ export function SunResultCard({
             style={{ marginTop: '0.6rem', background: '#fff8f3' }}
           >
             <p style={{ margin: '0 0 0.5rem', fontWeight: 600 }}>
-              📷 Want a tighter answer? Add photos taken in:{' '}
-              {coverage.suggestedWindowsPlain.length > 0
-                ? coverage.suggestedWindowsPlain.join(' · ')
-                : 'other times of day'}
+              📷 Want a tighter answer? Add a photo taken{' '}
+              {viewModel.seasonMissingPhotoTimes.length > 0
+                ? formatMissingTimesPlain(viewModel.seasonMissingPhotoTimes)
+                : coverage.suggestedWindowsPlain.length > 0
+                  ? `in ${coverage.suggestedWindowsPlain.join(' or ')}`
+                  : 'at another time of day'}
               .
             </p>
             <button
@@ -238,43 +276,81 @@ export function SunResultCard({
 
         <p style={{ margin: '0.35rem 0', fontWeight: 700, fontSize: '1.05rem' }}>
           <span aria-hidden="true">☀ </span>
-          {formatHoursRange(day.directSunH, viewModel.dayHasUncertainty)} direct sun
+          {formatDayHeadline(viewModel)}
         </p>
         <p style={{ margin: '0.2rem 0 0.65rem', fontWeight: 600 }}>
-          {formatDayIntervalsPlain(
-            day.intervals,
-            day.directSunH,
-            viewModel.dayHasUncertainty,
-            tzLabel,
-          )}
+          {formatDayIntervalsPlain(viewModel, tzLabel)}
         </p>
 
-        <div className="analysis-metric-grid">
-          <div className="analysis-metric-tile">
-            <span className="analysis-metric-label">Clear day (max possible)</span>
-            <span className="analysis-metric-value">
-              {day.energyKWhM2.clear.toFixed(1)} kWh/m²
-            </span>
-            <span style={{ fontSize: '0.85rem' }}>
-              Peak {Math.round(day.peakWM2)} W/m² at {day.peakAt} · DLI ≈{' '}
-              {Math.round(day.dliMol ?? 0)} mol/m²/day
-            </span>
+        {viewModel.isDayTooUncertain ? (
+          <p
+            className="analysis-consent-box"
+            style={{ margin: '0.5rem 0 0', fontWeight: 600 }}
+          >
+            Daily energy and peak light will appear once more photos narrow today&apos;s sun range to 2 hours or less.
+          </p>
+        ) : isDayExact ? (
+          <div className="analysis-metric-grid">
+            <div className="analysis-metric-tile">
+              <span className="analysis-metric-label">Clear day (max possible)</span>
+              <span className="analysis-metric-value">
+                {dayMax.energyKWhM2.clear.toFixed(1)} kWh/m²
+              </span>
+              <span style={{ fontSize: '0.85rem' }}>
+                Peak {Math.round(dayMax.peakWM2)} W/m²
+                {dayMax.peakWM2 > 0 ? ` at ${dayMax.peakAt}` : ''} · DLI ≈{' '}
+                {Math.round(dayMax.dliMol ?? 0)} mol/m²/day
+              </span>
+            </div>
+            <div className="analysis-metric-tile">
+              <span className="analysis-metric-label">
+                Typical day (est., monthly average)
+              </span>
+              <span className="analysis-metric-value">
+                {viewModel.dayMaxTypicalEnergyKWhM2.toFixed(1)} kWh/m²
+              </span>
+              <span style={{ fontSize: '0.85rem' }}>
+                Accounts for typical regional cloudiness · DLI ≈{' '}
+                {Math.round(viewModel.dayMaxTypicalDliMol)} mol/m²/day
+              </span>
+            </div>
           </div>
-          <div className="analysis-metric-tile">
-            <span className="analysis-metric-label">
-              Typical day (est., monthly average)
-            </span>
-            <span className="analysis-metric-value">
-              {viewModel.dayTypicalEnergyKWhM2.toFixed(1)} kWh/m²
-            </span>
-            <span style={{ fontSize: '0.85rem' }}>
-              Accounts for typical regional cloudiness · DLI ≈ {viewModel.dayTypicalDliMol}{' '}
-              mol/m²/day
-            </span>
+        ) : (
+          <div className="analysis-metric-grid">
+            <div className="analysis-metric-tile">
+              <span className="analysis-metric-label">Clear day (min–max range)</span>
+              <span className="analysis-metric-value">
+                {formatRangeDecimal(dayMin.energyKWhM2.clear, dayMax.energyKWhM2.clear)} kWh/m²
+              </span>
+              <span style={{ fontSize: '0.85rem' }}>
+                Peak {formatRangeInt(dayMin.peakWM2, dayMax.peakWM2)} W/m² · DLI ≈{' '}
+                {formatRangeInt(dayMin.dliMol ?? 0, dayMax.dliMol ?? 0)} mol/m²/day
+              </span>
+            </div>
+            <div className="analysis-metric-tile">
+              <span className="analysis-metric-label">
+                Typical day (est., monthly average)
+              </span>
+              <span className="analysis-metric-value">
+                {formatRangeDecimal(
+                  viewModel.dayMinTypicalEnergyKWhM2,
+                  viewModel.dayMaxTypicalEnergyKWhM2,
+                )}{' '}
+                kWh/m²
+              </span>
+              <span style={{ fontSize: '0.85rem' }}>
+                Accounts for typical regional cloudiness · DLI ≈{' '}
+                {formatRangeInt(
+                  viewModel.dayMinTypicalDliMol,
+                  viewModel.dayMaxTypicalDliMol,
+                )}{' '}
+                mol/m²/day
+              </span>
+            </div>
           </div>
-        </div>
+        )}
 
-        <SunIrradianceChart day={day} tzLabel={tzLabel} />
+        <SunIrradianceChart day={day} dayMax={dayMax} tzLabel={tzLabel} />
       </div>
 
       {/* Main action row */}
@@ -318,6 +394,14 @@ export function SunResultCard({
             Location: {viewModel.spot.lat.toFixed(4)}°, {viewModel.spot.lon.toFixed(4)}° ·
             Time zone: {viewModel.spot.tz}
           </p>
+          {viewModel.isDayTooUncertain && (
+            <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.88rem' }}>
+              Extreme mask bounds for {selectedDate} (all unknown shaded vs. all unknown lit):
+              Clear {dayMin.energyKWhM2.clear.toFixed(1)}–{dayMax.energyKWhM2.clear.toFixed(1)} kWh/m² ·
+              Peak {Math.round(dayMin.peakWM2)}–{Math.round(dayMax.peakWM2)} W/m² ·
+              DLI {Math.round(dayMin.dliMol ?? 0)}–{Math.round(dayMax.dliMol ?? 0)} mol/m²/day.
+            </p>
+          )}
 
           <div className="analysis-actions">
             <label className="analysis-field">

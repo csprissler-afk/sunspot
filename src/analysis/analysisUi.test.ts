@@ -218,7 +218,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     const mainClone = container.cloneNode(true) as HTMLElement;
     mainClone.querySelector('details.analysis-details')?.remove();
     expect(mainClone.textContent).not.toMatch(
-      /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI)\b/i,
+      /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI|DHI)\b/i,
     );
 
     // SVG Okabe-Ito greyscale-safe checks: <pattern> fills + legend + zero curves in uncertain bands
@@ -230,9 +230,12 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     expect(container.textContent).toContain('? Uncertain (needs photo — no curve)');
     assertNoCurveInUncertainBands(svg!);
 
-    // Details contains leaf schedule override + opt-in Gemini toggle + SVF
+    // Details contains leaf schedule override + opt-in Gemini toggle + SVF + DLI gloss + Data sources + lidar loader
     expect(detailsEl!.textContent).toContain('May 20 – Oct 20');
     expect(detailsEl!.textContent).toContain('SVF');
+    expect(detailsEl!.textContent).toContain('Daily Light Integral');
+    expect(detailsEl!.textContent).toContain('Data sources');
+    expect(detailsEl!.textContent).toContain('Load precomputed lidar prior (.json)');
     expect(detailsEl!.textContent).toContain('Check crops with Gemini');
 
     // Zero unexpected network requests across the entire 3-screen flow!

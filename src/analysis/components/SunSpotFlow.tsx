@@ -18,16 +18,27 @@ import '../analysis.css';
 import { classifyPointClassical } from '../classicalClassifier';
 import { classifyPointGemini } from '../geminiClassifier';
 import { decodeImageSource } from '../imageDecode';
+import {
+  applyLidarPriorToSpot,
+  parseLidarPriorJson,
+  toLidarPriorInput,
+} from '../lidarPrior';
 import { applyObservationsToMask } from '../maskUpdater';
 import { reidentifySpotBatch } from '../reidentify';
-import { buildSeasonViewModel } from '../seasonPresenter';
+import {
+  createSeasonWorkerClient,
+  type SeasonWorkerClient,
+} from '../seasonWorkerClient';
 import type {
   AnalyzedPhotoInput,
+  BuildSeasonViewModelOptions,
   ClassificationResult,
   GeminiConsentRequest,
   LeafScheduleConfig,
   NormalizedPoint,
+  ParsedLidarPrior,
   RgbImageData,
+  SeasonViewModel,
   SpotProposal,
 } from '../types';
 import { SpotTapStep, type TapPhotoEntry } from './SpotTapStep';
@@ -39,6 +50,10 @@ export type SunSpotFlowProps = {
   initialSpot?: ActiveSpotLocation;
   /** Optional decoder hook for headless/jsdom tests where canvas 2D is unavailable. */
   decodePhoto?: (item: IntakePhotoItem, rawFile?: File) => Promise<RgbImageData>;
+  /** Optional precomputed snapped-spot lidar prior (never auto-fetched from raw GPS). */
+  initialLidarPrior?: ParsedLidarPrior;
+  /** Optional worker client instance (primarily for testing async worker behavior). */
+  seasonWorkerClient?: SeasonWorkerClient;
 };
 
 const DEFAULT_YEAR = new Date().getUTCFullYear();
@@ -75,7 +90,12 @@ function resolveFallbackSpot(
  * 2. Tap spot on photo(s) (with < 0.7 confidence 1-tap check)
  * 3. Season-first Result Card (Clear vs Typical day + Okabe–Ito SVG chart)
  */
-export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
+export function SunSpotFlow({
+  initialSpot,
+  decodePhoto,
+  initialLidarPrior,
+  seasonWorkerClient,
+}: SunSpotFlowProps) {
   const [step, setStep] = useState<SunSpotFlowStep>('add');
   const [subMode, setSubMode] = useState<'none' | 'camera' | 'confirm-tz'>('none');
   const [activeSpot, setActiveSpot] = useState<ActiveSpotLocation | undefined>(initialSpot);
@@ -111,8 +131,26 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
   const [geminiBusy, setGeminiBusy] = useState(false);
   const [geminiError, setGeminiError] = useState<string | undefined>(undefined);
 
+  const [lidarPrior, setLidarPrior] = useState<ParsedLidarPrior | undefined>(
+    initialLidarPrior,
+  );
+  const [lidarPriorError, setLidarPriorError] = useState<string | undefined>(undefined);
+  const [workerViewModel, setWorkerViewModel] = useState<SeasonViewModel | undefined>(
+    undefined,
+  );
+  const [workerBusy, setWorkerBusy] = useState(false);
+
   const rawFilesByNameRef = useRef<Map<string, File>>(new Map());
   const previewUrlsRef = useRef<Set<string>>(new Set());
+  const ownWorkerClientRef = useRef<SeasonWorkerClient | null>(null);
+
+  const getWorkerClient = (): SeasonWorkerClient => {
+    if (seasonWorkerClient) return seasonWorkerClient;
+    if (!ownWorkerClientRef.current) {
+      ownWorkerClientRef.current = createSeasonWorkerClient();
+    }
+    return ownWorkerClientRef.current;
+  };
 
   useEffect(() => {
     for (const item of items) {
@@ -127,13 +165,40 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
           URL.revokeObjectURL(url);
         }
       }
+      if (ownWorkerClientRef.current) {
+        ownWorkerClientRef.current.terminate();
+        ownWorkerClientRef.current = null;
+      }
     };
   }, []);
 
-  const currentSpot = useMemo(
+  const baseSpot = useMemo(
     () => resolveFallbackSpot(activeSpot, items, heightAboveGroundM),
     [activeSpot, items, heightAboveGroundM],
   );
+
+  const currentSpot = useMemo(
+    () => applyLidarPriorToSpot(baseSpot, lidarPrior),
+    [baseSpot, lidarPrior],
+  );
+
+  const handleSelectLidarPriorFile = async (file: File) => {
+    setLidarPriorError(undefined);
+    try {
+      const text = await file.text();
+      const parsed = parseLidarPriorJson(text);
+      setLidarPrior(parsed);
+    } catch {
+      setLidarPriorError(
+        'Could not load that lidar prior file. Check that it is a valid SunSpot lidar JSON report.',
+      );
+    }
+  };
+
+  const handleClearLidarPrior = () => {
+    setLidarPrior(undefined);
+    setLidarPriorError(undefined);
+  };
 
   const decodeSingleItem = async (item: IntakePhotoItem): Promise<RgbImageData> => {
     const rawFile = rawFilesByNameRef.current.get(item.record.fileName);
@@ -468,6 +533,10 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
     setGeminiResults({});
     setConfirmedIds({});
     setGeminiError(undefined);
+    setLidarPrior(undefined);
+    setLidarPriorError(undefined);
+    setWorkerViewModel(undefined);
+    setWorkerBusy(false);
     rawFilesByNameRef.current.clear();
   };
 
@@ -490,31 +559,92 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
     return out;
   }, [step, decodedEntries, proposals, classifications, geminiResults]);
 
-  const resultViewModel = useMemo(() => {
-    if (step !== 'result' || analyzedPhotos.length === 0) return undefined;
+  const appliedMasks = useMemo(() => {
+    if (step !== 'result' || (analyzedPhotos.length === 0 && !lidarPrior)) {
+      return undefined;
+    }
     const observations = analyzedPhotos.map(
       (a) => (a.gemini ?? a.classical).observation,
     );
-    const applied = applyObservationsToMask(currentSpot.id, observations);
-    return buildSeasonViewModel(
+    return applyObservationsToMask(currentSpot.id, observations, {
+      lidarPrior: lidarPrior ? toLidarPriorInput(lidarPrior) : undefined,
+    });
+  }, [step, analyzedPhotos, currentSpot.id, lidarPrior]);
+
+  const seasonOptions: BuildSeasonViewModelOptions = useMemo(
+    () => ({
+      year: Number(selectedDate.slice(0, 4)) || DEFAULT_YEAR,
+      representativeDate: selectedDate,
+      forceLeaf:
+        leafConfig.mode === 'always-on'
+          ? 'on'
+          : leafConfig.mode === 'always-off'
+            ? 'off'
+            : undefined,
+      provenance: appliedMasks?.provenance,
+    }),
+    [selectedDate, leafConfig.mode, appliedMasks?.provenance],
+  );
+
+  const shouldUseAsyncWorker = seasonWorkerClient
+    ? seasonWorkerClient.isUsingWorker
+    : typeof Worker !== 'undefined';
+
+  const syncViewModel = useMemo(() => {
+    if (shouldUseAsyncWorker || !appliedMasks) return undefined;
+    return getWorkerClient().computeSync(
       currentSpot,
-      applied.leafOnMask,
-      applied.leafOffMask,
-      {
-        year: Number(selectedDate.slice(0, 4)) || DEFAULT_YEAR,
-        representativeDate: selectedDate,
-        forceLeaf:
-          leafConfig.mode === 'always-on'
-            ? 'on'
-            : leafConfig.mode === 'always-off'
-              ? 'off'
-              : undefined,
-      },
+      appliedMasks.leafOnMask,
+      appliedMasks.leafOffMask,
+      seasonOptions,
     );
-  }, [step, analyzedPhotos, currentSpot, selectedDate, leafConfig.mode]);
+  }, [shouldUseAsyncWorker, appliedMasks, currentSpot, seasonOptions]);
+
+  useEffect(() => {
+    if (!shouldUseAsyncWorker || !appliedMasks) {
+      setWorkerBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setWorkerBusy(true);
+    void getWorkerClient()
+      .compute(
+        currentSpot,
+        appliedMasks.leafOnMask,
+        appliedMasks.leafOffMask,
+        seasonOptions,
+      )
+      .then((vm) => {
+        if (!cancelled && vm !== null) {
+          setWorkerViewModel(vm);
+          setWorkerBusy(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkerBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldUseAsyncWorker, appliedMasks, currentSpot, seasonOptions]);
+
+  const resultViewModel = shouldUseAsyncWorker ? workerViewModel : syncViewModel;
 
   // Screen 3: Season-first Result Card
-  if (step === 'result' && resultViewModel) {
+  if (step === 'result') {
+    if (!resultViewModel) {
+      return (
+        <div className="analysis-root">
+          <section className="analysis-card" aria-label="Calculating sun results">
+            <p role="status" style={{ margin: 0, fontWeight: 700 }}>
+              Calculating growing-season sun results…
+            </p>
+          </section>
+        </div>
+      );
+    }
     return (
       <div className="analysis-root">
         <SunResultCard
@@ -535,6 +665,11 @@ export function SunSpotFlow({ initialSpot, decodePhoto }: SunSpotFlowProps) {
           }}
           onAdjustSpotTap={() => setStep('tap')}
           onStartOver={handleReset}
+          lidarPriorLabel={lidarPrior?.datasetLabel}
+          lidarPriorError={lidarPriorError}
+          onSelectLidarPriorFile={(file) => void handleSelectLidarPriorFile(file)}
+          onClearLidarPrior={lidarPrior ? handleClearLidarPrior : undefined}
+          workerBusy={workerBusy}
         />
       </div>
     );

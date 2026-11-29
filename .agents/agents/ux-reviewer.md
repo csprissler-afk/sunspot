@@ -1,7 +1,7 @@
 ---
 name: ux-reviewer
 description: Reviews user-facing builds for simplicity, clarity and accessibility by actually using the app in the browser. Writes findings only; never edits source code.
-model: flash
+model: inherit
 mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox

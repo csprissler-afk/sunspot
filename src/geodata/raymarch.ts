@@ -3,6 +3,7 @@ import {
   type HorizonMask,
   type LeafState,
   type Observation,
+  type OccluderKind,
   type Spot,
 } from '../../contracts/types.ts';
 import {
@@ -32,6 +33,10 @@ const DEFAULT_H_EYE_M = 0.4;
 const DEFAULT_MIN_TERRAIN_DIST_M = 3.0;
 const DEFAULT_NEAR_CANOPY_MIN_M = 1.5;
 const DEFAULT_TILT_RADIUS_M = 5.0;
+export const DEFAULT_STRUCTURE_MAX_RESIDUAL_M = 0.2;
+export const DEFAULT_VEGETATION_MIN_RESIDUAL_M = 0.5;
+const MIN_ELEVATED_CELLS_FOR_CLASSIFICATION = 7;
+const MIN_POINTS_FOR_PLANE_RESIDUAL = 4;
 
 const DEFAULT_ASSUMPTIONS: SurfacePriorAssumptions = {
   assumedLeafOnCrownExtraM: 0,
@@ -71,16 +76,12 @@ function isValidElevation(val: number | undefined, nodataValue?: number): val is
   return true;
 }
 
-/**
- * Samples `grid` at true-north ENU offset `(eastOffsetM, northOffsetM)` relative to `spot`
- * using bilinear interpolation across valid neighbors. Returns `null` when out of bounds or nodata.
- */
-export function sampleSurfaceAtEnuOffset(
+function enuOffsetToGridCoords(
   grid: SurfaceGrid,
   anchor: SpotGridAnchor,
   eastOffsetM: number,
   northOffsetM: number,
-): number | null {
+): { colF: number; rowF: number } {
   const targetEastM = anchor.spotEastM + eastOffsetM;
   const targetNorthM = anchor.spotNorthM + northOffsetM;
 
@@ -92,8 +93,44 @@ export function sampleSurfaceAtEnuOffset(
     yM = p.yM;
   }
 
-  const colF = (xM - grid.originXM) / grid.cellSizeM;
-  const rowF = (grid.originYM - yM) / grid.cellSizeM;
+  return {
+    colF: (xM - grid.originXM) / grid.cellSizeM,
+    rowF: (grid.originYM - yM) / grid.cellSizeM,
+  };
+}
+
+function gridCellToEnuOffset(
+  grid: SurfaceGrid,
+  anchor: SpotGridAnchor,
+  col: number,
+  row: number,
+): { eastOff: number; northOff: number } {
+  const xM = grid.originXM + col * grid.cellSizeM;
+  const yM = grid.originYM - row * grid.cellSizeM;
+  if (grid.crs === 'epsg3979') {
+    const enu = epsg3979ToEnu(xM, yM, grid.anchorLat, grid.anchorLon);
+    return {
+      eastOff: enu.eastM - anchor.spotEastM,
+      northOff: enu.northM - anchor.spotNorthM,
+    };
+  }
+  return {
+    eastOff: xM - anchor.spotEastM,
+    northOff: yM - anchor.spotNorthM,
+  };
+}
+
+/**
+ * Samples `grid` at true-north ENU offset `(eastOffsetM, northOffsetM)` relative to `spot`
+ * using bilinear interpolation across valid neighbors. Returns `null` when out of bounds or nodata.
+ */
+export function sampleSurfaceAtEnuOffset(
+  grid: SurfaceGrid,
+  anchor: SpotGridAnchor,
+  eastOffsetM: number,
+  northOffsetM: number,
+): number | null {
+  const { colF, rowF } = enuOffsetToGridCoords(grid, anchor, eastOffsetM, northOffsetM);
   if (
     colF < -0.5 ||
     colF > grid.width - 0.5 ||
@@ -626,6 +663,502 @@ function computeSampleAngleBounds(
   return { nomDeg, loDeg, hiDeg };
 }
 
+type PlaneFitResult = {
+  meanDc: number;
+  meanDr: number;
+  meanZ: number;
+  a: number;
+  b: number;
+  rms: number;
+};
+
+type DsmPatchInspection = {
+  col: number;
+  row: number;
+  elevatedCount: number;
+  groundCount: number;
+  centerElevated: boolean;
+  maxElevatedZ: number;
+  plane: PlaneFitResult | null;
+  rms: number | null;
+};
+
+type OccluderClassification = {
+  occluder: OccluderKind;
+  dsmRoughnessM: number | null;
+};
+
+function gridsShareLayout(a: SurfaceGrid, b: SurfaceGrid): boolean {
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.cellSizeM === b.cellSizeM &&
+    a.originXM === b.originXM &&
+    a.originYM === b.originYM &&
+    a.crs === b.crs &&
+    a.anchorLat === b.anchorLat &&
+    a.anchorLon === b.anchorLon
+  );
+}
+
+function sampleDtmAtDsmCell(
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  col: number,
+  row: number,
+): number | null {
+  if (col < 0 || col >= dsm.width || row < 0 || row >= dsm.height) return null;
+  if (shareLayout) {
+    const v = dtm.data[row * dtm.width + col];
+    return isValidElevation(v, dtm.nodataValue) ? v : null;
+  }
+  const { eastOff, northOff } = gridCellToEnuOffset(dsm, dsmAnchor, col, row);
+  return sampleSurfaceAtEnuOffset(dtm, dtmAnchor, eastOff, northOff);
+}
+
+function inspectDsmCell(
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  col: number,
+  row: number,
+  canopyThresholdM: number,
+): { valid: boolean; elevated: boolean; ground: boolean; zDsm: number | null; zDtm: number | null } {
+  if (col < 0 || col >= dsm.width || row < 0 || row >= dsm.height) {
+    return { valid: false, elevated: false, ground: false, zDsm: null, zDtm: null };
+  }
+  const zDsm = dsm.data[row * dsm.width + col];
+  if (!isValidElevation(zDsm, dsm.nodataValue)) {
+    return { valid: false, elevated: false, ground: false, zDsm: null, zDtm: null };
+  }
+  const zDtm = sampleDtmAtDsmCell(dsm, dtm, dsmAnchor, dtmAnchor, shareLayout, col, row);
+  if (zDtm === null) {
+    return { valid: false, elevated: false, ground: false, zDsm, zDtm: null };
+  }
+  const elevated = zDsm - zDtm >= canopyThresholdM;
+  return { valid: true, elevated, ground: !elevated, zDsm, zDtm };
+}
+
+function fitPlaneOls(
+  points: ReadonlyArray<{ dc: number; dr: number; z: number }>,
+): PlaneFitResult | null {
+  const n = points.length;
+  if (n < MIN_POINTS_FOR_PLANE_RESIDUAL) return null;
+
+  let sumDc = 0;
+  let sumDr = 0;
+  let sumZ = 0;
+  for (const pt of points) {
+    sumDc += pt.dc;
+    sumDr += pt.dr;
+    sumZ += pt.z;
+  }
+  const meanDc = sumDc / n;
+  const meanDr = sumDr / n;
+  const meanZ = sumZ / n;
+
+  let sUU = 0;
+  let sUV = 0;
+  let sVV = 0;
+  let sUW = 0;
+  let sVW = 0;
+  for (const pt of points) {
+    const u = pt.dc - meanDc;
+    const v = pt.dr - meanDr;
+    const w = pt.z - meanZ;
+    sUU += u * u;
+    sUV += u * v;
+    sVV += v * v;
+    sUW += u * w;
+    sVW += v * w;
+  }
+
+  const det = sUU * sVV - sUV * sUV;
+  if (det < 1e-10) return null;
+
+  const a = (sVV * sUW - sUV * sVW) / det;
+  const b = (sUU * sVW - sUV * sUW) / det;
+
+  let errSqSum = 0;
+  for (const pt of points) {
+    const u = pt.dc - meanDc;
+    const v = pt.dr - meanDr;
+    const w = pt.z - meanZ;
+    const err = w - (a * u + b * v);
+    errSqSum += err * err;
+  }
+
+  return {
+    meanDc,
+    meanDr,
+    meanZ,
+    a,
+    b,
+    rms: Math.sqrt(errSqSum / n),
+  };
+}
+
+function evalPlaneAt(fit: PlaneFitResult, dc: number, dr: number): number {
+  return fit.meanZ + fit.a * (dc - fit.meanDc) + fit.b * (dr - fit.meanDr);
+}
+
+function inspectDsmPatch3x3(
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  centerCol: number,
+  centerRow: number,
+  canopyThresholdM: number,
+): DsmPatchInspection {
+  const elevatedPoints: Array<{ dc: number; dr: number; z: number }> = [];
+  let groundCount = 0;
+  let centerElevated = false;
+  let maxElevatedZ = -Infinity;
+
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      const cell = inspectDsmCell(
+        dsm,
+        dtm,
+        dsmAnchor,
+        dtmAnchor,
+        shareLayout,
+        centerCol + dc,
+        centerRow + dr,
+        canopyThresholdM,
+      );
+      if (!cell.valid || cell.zDsm === null) continue;
+      if (cell.elevated) {
+        elevatedPoints.push({ dc, dr, z: cell.zDsm });
+        if (cell.zDsm > maxElevatedZ) maxElevatedZ = cell.zDsm;
+        if (dc === 0 && dr === 0) centerElevated = true;
+      } else {
+        groundCount++;
+      }
+    }
+  }
+
+  const plane = fitPlaneOls(elevatedPoints);
+  return {
+    col: centerCol,
+    row: centerRow,
+    elevatedCount: elevatedPoints.length,
+    groundCount,
+    centerElevated,
+    maxElevatedZ,
+    plane,
+    rms: plane ? plane.rms : null,
+  };
+}
+
+function resolveWinningHitCell(
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  hitEastOff: number,
+  hitNorthOff: number,
+  canopyThresholdM: number,
+):
+  | { kind: 'elevated'; col: number; row: number; zHit: number }
+  | { kind: 'terrain' }
+  | { kind: 'unknown' } {
+  const { colF, rowF } = enuOffsetToGridCoords(dsm, dsmAnchor, hitEastOff, hitNorthOff);
+  const clampCol = (c: number) => Math.max(0, Math.min(dsm.width - 1, c));
+  const clampRow = (r: number) => Math.max(0, Math.min(dsm.height - 1, r));
+
+  const nearestCol = clampCol(Math.round(colF));
+  const nearestRow = clampRow(Math.round(rowF));
+  const nearest = inspectDsmCell(
+    dsm,
+    dtm,
+    dsmAnchor,
+    dtmAnchor,
+    shareLayout,
+    nearestCol,
+    nearestRow,
+    canopyThresholdM,
+  );
+  if (nearest.elevated && nearest.zDsm !== null) {
+    return { kind: 'elevated', col: nearestCol, row: nearestRow, zHit: nearest.zDsm };
+  }
+
+  const c0 = clampCol(Math.floor(colF));
+  const r0 = clampRow(Math.floor(rowF));
+  const c1 = clampCol(c0 + 1);
+  const r1 = clampRow(r0 + 1);
+  const corners: Array<[number, number]> = [
+    [c0, r0],
+    [c1, r0],
+    [c0, r1],
+    [c1, r1],
+  ];
+
+  let bestCorner: { col: number; row: number; zHit: number; dist2: number } | null = null;
+  let sawValidGround = nearest.ground;
+
+  for (const [c, r] of corners) {
+    const info = inspectDsmCell(
+      dsm,
+      dtm,
+      dsmAnchor,
+      dtmAnchor,
+      shareLayout,
+      c,
+      r,
+      canopyThresholdM,
+    );
+    if (info.ground) sawValidGround = true;
+    if (!info.elevated || info.zDsm === null) continue;
+    const dist2 = (c - colF) * (c - colF) + (r - rowF) * (r - rowF);
+    if (
+      !bestCorner ||
+      info.zDsm > bestCorner.zHit + 1e-6 ||
+      (Math.abs(info.zDsm - bestCorner.zHit) <= 1e-6 && dist2 < bestCorner.dist2)
+    ) {
+      bestCorner = { col: c, row: r, zHit: info.zDsm, dist2 };
+    }
+  }
+
+  if (bestCorner) {
+    return {
+      kind: 'elevated',
+      col: bestCorner.col,
+      row: bestCorner.row,
+      zHit: bestCorner.zHit,
+    };
+  }
+  return sawValidGround ? { kind: 'terrain' } : { kind: 'unknown' };
+}
+
+function classifyElevatedHitOccluder(
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  hitEastOff: number,
+  hitNorthOff: number,
+  raySinAz: number,
+  rayCosAz: number,
+  canopyThresholdM: number,
+  structureMaxResidualM: number,
+  vegetationMinResidualM: number,
+): OccluderClassification {
+  const resolved = resolveWinningHitCell(
+    dsm,
+    dtm,
+    dsmAnchor,
+    dtmAnchor,
+    shareLayout,
+    hitEastOff,
+    hitNorthOff,
+    canopyThresholdM,
+  );
+  if (resolved.kind !== 'elevated') {
+    return { occluder: resolved.kind, dsmRoughnessM: null };
+  }
+
+  const { col: colHit, row: rowHit, zHit } = resolved;
+  const patchCache = new Map<string, DsmPatchInspection>();
+  const getPatch = (c: number, r: number): DsmPatchInspection => {
+    const key = `${c},${r}`;
+    const existing = patchCache.get(key);
+    if (existing) return existing;
+    const p = inspectDsmPatch3x3(
+      dsm,
+      dtm,
+      dsmAnchor,
+      dtmAnchor,
+      shareLayout,
+      c,
+      r,
+      canopyThresholdM,
+    );
+    patchCache.set(key, p);
+    return p;
+  };
+
+  const centerPatch = getPatch(colHit, rowHit);
+
+  // Fast path: unobstructed interior 3x3 patch that is cleanly planar.
+  if (
+    centerPatch.groundCount === 0 &&
+    centerPatch.elevatedCount >= MIN_ELEVATED_CELLS_FOR_CLASSIFICATION &&
+    centerPatch.rms !== null &&
+    centerPatch.rms <= structureMaxResidualM
+  ) {
+    return { occluder: 'structure', dsmRoughnessM: Number(centerPatch.rms.toFixed(4)) };
+  }
+
+  // Compute 1- and 2-cell inward shifts behind the hit cell along the ray,
+  // starting from the hit cell center and scaled so diagonal rays advance full Chebyshev rings.
+  const hitCellEnu = gridCellToEnuOffset(dsm, dsmAnchor, colHit, rowHit);
+  const chebScale = 1 / Math.max(1e-6, Math.abs(raySinAz), Math.abs(rayCosAz));
+  const inwardSteps: Array<{ col: number; row: number }> = [];
+  for (let k = 1; k <= 2; k++) {
+    const stepM = k * dsm.cellSizeM * chebScale;
+    const { colF, rowF } = enuOffsetToGridCoords(
+      dsm,
+      dsmAnchor,
+      hitCellEnu.eastOff + stepM * raySinAz,
+      hitCellEnu.northOff + stepM * rayCosAz,
+    );
+    const c = Math.max(0, Math.min(dsm.width - 1, Math.round(colF)));
+    const r = Math.max(0, Math.min(dsm.height - 1, Math.round(rowF)));
+    if (c === colHit && r === rowHit) continue;
+    const cell = inspectDsmCell(
+      dsm,
+      dtm,
+      dsmAnchor,
+      dtmAnchor,
+      shareLayout,
+      c,
+      r,
+      canopyThresholdM,
+    );
+    // Stop advancing along the ray if a ground gap separates the hit from what lies behind it.
+    if (!cell.elevated) break;
+    if (!inwardSteps.some((s) => s.col === c && s.row === r)) {
+      inwardSteps.push({ col: c, row: r });
+    }
+  }
+
+  const neighbors8: Array<{ col: number; row: number }> = [];
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      if (dc === 0 && dr === 0) continue;
+      const c = colHit + dc;
+      const r = rowHit + dr;
+      const cell = inspectDsmCell(
+        dsm,
+        dtm,
+        dsmAnchor,
+        dtmAnchor,
+        shareLayout,
+        c,
+        r,
+        canopyThresholdM,
+      );
+      if (cell.elevated) neighbors8.push({ col: c, row: r });
+    }
+  }
+
+  const isEdgeOrSparseHit =
+    centerPatch.groundCount > 0 ||
+    centerPatch.elevatedCount < MIN_ELEVATED_CELLS_FOR_CLASSIFICATION;
+
+  const ring2Connected: Array<{ col: number; row: number }> = [];
+  if (isEdgeOrSparseHit) {
+    for (let dr = -2; dr <= 2; dr++) {
+      for (let dc = -2; dc <= 2; dc++) {
+        if (Math.max(Math.abs(dc), Math.abs(dr)) !== 2) continue;
+        const c = colHit + dc;
+        const r = rowHit + dr;
+        const cell = inspectDsmCell(
+          dsm,
+          dtm,
+          dsmAnchor,
+          dtmAnchor,
+          shareLayout,
+          c,
+          r,
+          canopyThresholdM,
+        );
+        if (!cell.elevated) continue;
+        const bridged = neighbors8.some(
+          (n) => Math.abs(n.col - c) <= 1 && Math.abs(n.row - r) <= 1,
+        );
+        if (bridged) ring2Connected.push({ col: c, row: r });
+      }
+    }
+  }
+
+  const structureCandidates: DsmPatchInspection[] = [];
+  const seenCandidates = new Set<string>();
+  const addCandidate = (c: number, r: number) => {
+    const key = `${c},${r}`;
+    if (seenCandidates.has(key)) return;
+    seenCandidates.add(key);
+    structureCandidates.push(getPatch(c, r));
+  };
+
+  for (const s of inwardSteps) addCandidate(s.col, s.row);
+  for (const n of neighbors8) addCandidate(n.col, n.row);
+  for (const r2 of ring2Connected) addCandidate(r2.col, r2.row);
+  addCandidate(colHit, rowHit);
+
+  const planeMatchesHit = (patch: DsmPatchInspection): boolean => {
+    if (!patch.plane) return false;
+    const zPlaneAtHit = evalPlaneAt(patch.plane, colHit - patch.col, rowHit - patch.row);
+    if (centerPatch.groundCount === 0) {
+      return Math.abs(zPlaneAtHit - zHit) <= Math.max(0.35, 1.5 * structureMaxResidualM);
+    }
+    return zPlaneAtHit >= zHit - 0.5 && patch.maxElevatedZ >= zHit - 1.5;
+  };
+
+  // Building-eave & gable-ridge guard: check clean interior elevated patches (groundCount === 0) first,
+  // then any 7+/9 elevated planar patch matching the hit height.
+  for (const requireNoGround of [true, false]) {
+    for (const cand of structureCandidates) {
+      if (requireNoGround && cand.groundCount > 0) continue;
+      if (
+        cand.elevatedCount >= MIN_ELEVATED_CELLS_FOR_CLASSIFICATION &&
+        cand.rms !== null &&
+        cand.rms <= structureMaxResidualM &&
+        planeMatchesHit(cand)
+      ) {
+        return { occluder: 'structure', dsmRoughnessM: Number(cand.rms.toFixed(4)) };
+      }
+    }
+  }
+
+  // Not a planar structure. Evaluate for vegetation (>= 7/9 elevated cells and rough) vs unknown.
+  const inwardPatches = inwardSteps
+    .map((s) => getPatch(s.col, s.row))
+    .filter((p) => p.maxElevatedZ >= zHit - 1.5);
+
+  let evaluatedPatch: DsmPatchInspection | null = null;
+  if (
+    centerPatch.groundCount === 0 &&
+    centerPatch.elevatedCount >= MIN_ELEVATED_CELLS_FOR_CLASSIFICATION
+  ) {
+    evaluatedPatch = centerPatch;
+  } else {
+    evaluatedPatch =
+      inwardPatches.find(
+        (p) =>
+          p.groundCount === 0 &&
+          p.elevatedCount >= MIN_ELEVATED_CELLS_FOR_CLASSIFICATION,
+      ) ??
+      [...inwardPatches, centerPatch].find(
+        (p) => p.elevatedCount >= MIN_ELEVATED_CELLS_FOR_CLASSIFICATION,
+      ) ??
+      null;
+  }
+
+  if (!evaluatedPatch || evaluatedPatch.rms === null) {
+    return {
+      occluder: 'unknown',
+      dsmRoughnessM: centerPatch.rms !== null ? Number(centerPatch.rms.toFixed(4)) : null,
+    };
+  }
+
+  const roundedRms = Number(evaluatedPatch.rms.toFixed(4));
+  if (evaluatedPatch.rms >= vegetationMinResidualM) {
+    return { occluder: 'vegetation', dsmRoughnessM: roundedRms };
+  }
+  return { occluder: 'unknown', dsmRoughnessM: roundedRms };
+}
+
 /**
  * Full two-zone surface ray-marcher and diagnostic analyzer:
  * - Zone 1 (`0..radiusM`, default `100 m`): 1 m DSM + 1 m bare-earth DTM
@@ -653,10 +1186,25 @@ export function analyzeSurface(
   const dtmVerticalErrorM = Math.max(0, options.dtmVerticalErrorM ?? 0.05);
   const includeEarthCurvature = options.includeEarthCurvature ?? true;
 
+  const canopyThresholdM = Math.max(
+    0,
+    options.canopyThresholdM ??
+      options.assumptions?.canopyThresholdM ??
+      DEFAULT_ASSUMPTIONS.canopyThresholdM,
+  );
+  const structureMaxResidualM = Math.max(
+    0,
+    options.structureMaxResidualM ?? DEFAULT_STRUCTURE_MAX_RESIDUAL_M,
+  );
+  const vegetationMinResidualM = Math.max(
+    structureMaxResidualM,
+    options.vegetationMinResidualM ?? DEFAULT_VEGETATION_MIN_RESIDUAL_M,
+  );
+
   const assumptions: SurfacePriorAssumptions = {
     assumedLeafOnCrownExtraM: Math.max(0, options.assumptions?.assumedLeafOnCrownExtraM ?? 0),
     assumedGrowthSince2022M: Math.max(0, options.assumptions?.assumedGrowthSince2022M ?? 0),
-    canopyThresholdM: options.assumptions?.canopyThresholdM ?? DEFAULT_ASSUMPTIONS.canopyThresholdM,
+    canopyThresholdM,
   };
   const extraAssumptionM =
     assumptions.assumedLeafOnCrownExtraM + assumptions.assumedGrowthSince2022M;
@@ -708,12 +1256,20 @@ export function analyzeSurface(
   const dsmLocalHi = new Float64Array(HORIZON_MASK_BINS);
   const dsmLocalDist = new Float64Array(HORIZON_MASK_BINS);
   const dsmLocalHeight = new Float64Array(HORIZON_MASK_BINS);
+  const dsmLocalEast = new Float64Array(HORIZON_MASK_BINS);
+  const dsmLocalNorth = new Float64Array(HORIZON_MASK_BINS);
+  const dsmLocalSinAz = new Float64Array(HORIZON_MASK_BINS);
+  const dsmLocalCosAz = new Float64Array(HORIZON_MASK_BINS);
 
   const farCombinedNom = new Float64Array(HORIZON_MASK_BINS);
   const farCombinedLo = new Float64Array(HORIZON_MASK_BINS);
   const farCombinedHi = new Float64Array(HORIZON_MASK_BINS);
   const farCombinedDist = new Float64Array(HORIZON_MASK_BINS);
   const farCombinedHeight = new Float64Array(HORIZON_MASK_BINS);
+  const farCombinedEast = new Float64Array(HORIZON_MASK_BINS);
+  const farCombinedNorth = new Float64Array(HORIZON_MASK_BINS);
+  const farCombinedSinAz = new Float64Array(HORIZON_MASK_BINS);
+  const farCombinedCosAz = new Float64Array(HORIZON_MASK_BINS);
   const farCombinedSource = new Uint8Array(HORIZON_MASK_BINS); // 0 none, 1 farDsm/dsm, 2 dtmFallback
 
   const terrainRawNom = new Float64Array(HORIZON_MASK_BINS).fill(-90);
@@ -732,6 +1288,10 @@ export function analyzeSurface(
     let nominalDsmMax = 0;
     let nominalDsmDist = 0;
     let nominalDsmH = 0;
+    let nominalDsmEast = 0;
+    let nominalDsmNorth = 0;
+    let nominalDsmSinAz = 0;
+    let nominalDsmCosAz = 1;
     let nominalDtmMaxRaw = -90;
     let nominalAssumedMax = 0;
 
@@ -794,6 +1354,10 @@ export function analyzeSurface(
                   nominalDsmMax = clampedNom;
                   nominalDsmDist = dist;
                   nominalDsmH = Math.max(0, relS);
+                  nominalDsmEast = eastOff;
+                  nominalDsmNorth = northOff;
+                  nominalDsmSinAz = sinAz;
+                  nominalDsmCosAz = cosAz;
                 }
                 if (assumedExtraNom !== null) {
                   const canopyAbove =
@@ -822,6 +1386,10 @@ export function analyzeSurface(
     dsmLocalHi[az] = Math.max(nominalDsmMax, maxDsmAcrossSpot);
     dsmLocalDist[az] = nominalDsmDist;
     dsmLocalHeight[az] = nominalDsmH;
+    dsmLocalEast[az] = nominalDsmEast;
+    dsmLocalNorth[az] = nominalDsmNorth;
+    dsmLocalSinAz[az] = nominalDsmSinAz;
+    dsmLocalCosAz[az] = nominalDsmCosAz;
 
     terrainRawNom[az] = nominalDtmMaxRaw;
     const clampedDtmNom = clampElDeg(nominalDtmMaxRaw);
@@ -844,6 +1412,10 @@ export function analyzeSurface(
     let bestFarDsmDist = 0;
     let bestFarDsmH = 0;
     let bestFarSource = 0;
+    let bestFarEast = 0;
+    let bestFarNorth = 0;
+    let bestFarSinAz = 0;
+    let bestFarCosAz = 1;
     let bestFarAssumed = 0;
 
     let bestFarDtmRaw = terrainRawNom[az]!;
@@ -912,6 +1484,10 @@ export function analyzeSurface(
             bestFarDsmDist = dist;
             bestFarDsmH = Math.max(0, relS);
             bestFarSource = usedSource;
+            bestFarEast = eastOff;
+            bestFarNorth = northOff;
+            bestFarSinAz = sinAz;
+            bestFarCosAz = cosAz;
           }
           if (bS.loDeg > bestFarDsmLo) bestFarDsmLo = bS.loDeg;
           if (bS.hiDeg > bestFarDsmHi) bestFarDsmHi = bS.hiDeg;
@@ -934,6 +1510,10 @@ export function analyzeSurface(
     farCombinedHi[az] = bestFarDsmHi;
     farCombinedDist[az] = bestFarDsmDist;
     farCombinedHeight[az] = bestFarDsmH;
+    farCombinedEast[az] = bestFarEast;
+    farCombinedNorth[az] = bestFarNorth;
+    farCombinedSinAz[az] = bestFarSinAz;
+    farCombinedCosAz[az] = bestFarCosAz;
     farCombinedSource[az] = bestFarSource;
 
     terrainRawNom[az] = bestFarDtmRaw;
@@ -947,13 +1527,22 @@ export function analyzeSurface(
   }
 
   // Merge Zone 1 & Zone 2 into final per-degree bins + contracts
+  const zone1ShareLayout = gridsShareLayout(dsm, dtm);
+  const farDsmEffective = farDsmGrid ?? dsm;
+  const farDtmEffective = farDtmGrid ?? dtm;
+  const farDsmAnchorEffective = farDsmAnchor ?? dsmAnchor;
+  const farDtmAnchorEffective = farDtmAnchor ?? dtmAnchor;
+  const zone2ShareLayout = gridsShareLayout(farDsmEffective, farDtmEffective);
+
   const bins: AzimuthHorizonBin[] = new Array(HORIZON_MASK_BINS);
   const combinedLoArr = new Array<number>(HORIZON_MASK_BINS);
   const combinedHiArr = new Array<number>(HORIZON_MASK_BINS);
+  const terrainElArr = new Array<number>(HORIZON_MASK_BINS);
   const terrainLoArr = new Array<number>(HORIZON_MASK_BINS);
   const terrainHiArr = new Array<number>(HORIZON_MASK_BINS);
   const dsmLocalLoArr = new Array<number>(HORIZON_MASK_BINS);
   const dsmLocalHiArr = new Array<number>(HORIZON_MASK_BINS);
+  const occluderArr = new Array<OccluderKind>(HORIZON_MASK_BINS);
   const observations: Observation[] = new Array(HORIZON_MASK_BINS);
 
   for (let az = 0; az < HORIZON_MASK_BINS; az++) {
@@ -990,12 +1579,54 @@ export function analyzeSurface(
       }
     }
 
+    let classification: OccluderClassification;
+    if (
+      combinedEl <= 0.01 ||
+      dominantZone === 'none' ||
+      dominantZone === 'dtm-fallback' ||
+      combinedEl <= tEl + 0.25
+    ) {
+      classification = { occluder: 'terrain', dsmRoughnessM: null };
+    } else if (dominantZone === 'dsm-100m') {
+      classification = classifyElevatedHitOccluder(
+        dsm,
+        dtm,
+        dsmAnchor,
+        dtmAnchor,
+        zone1ShareLayout,
+        dsmLocalEast[az]!,
+        dsmLocalNorth[az]!,
+        dsmLocalSinAz[az]!,
+        dsmLocalCosAz[az]!,
+        canopyThresholdM,
+        structureMaxResidualM,
+        vegetationMinResidualM,
+      );
+    } else {
+      classification = classifyElevatedHitOccluder(
+        farDsmEffective,
+        farDtmEffective,
+        farDsmAnchorEffective,
+        farDtmAnchorEffective,
+        zone2ShareLayout,
+        farCombinedEast[az]!,
+        farCombinedNorth[az]!,
+        farCombinedSinAz[az]!,
+        farCombinedCosAz[az]!,
+        canopyThresholdM,
+        structureMaxResidualM,
+        vegetationMinResidualM,
+      );
+    }
+
     combinedLoArr[az] = loDeg;
     combinedHiArr[az] = hiDeg;
+    terrainElArr[az] = tEl;
     terrainLoArr[az] = tLo;
     terrainHiArr[az] = tHi;
     dsmLocalLoArr[az] = clampElDeg(dsmLocalLo[az]!);
     dsmLocalHiArr[az] = clampElDeg(dsmLocalHi[az]!);
+    occluderArr[az] = classification.occluder;
 
     bins[az] = {
       azDeg: az,
@@ -1010,6 +1641,8 @@ export function analyzeSurface(
       dominantZone,
       obstacleDistM,
       obstacleHeightAboveSpotM,
+      occluder: classification.occluder,
+      dsmRoughnessM: classification.dsmRoughnessM,
     };
 
     const midDeg = 0.5 * (loDeg + hiDeg);
@@ -1027,6 +1660,8 @@ export function analyzeSurface(
       confidence,
       leaf: leafState,
       source: { dataset: datasetId },
+      occluder: classification.occluder,
+      terrainElDeg: tEl,
     };
   }
 
@@ -1038,9 +1673,30 @@ export function analyzeSurface(
     assumptions.canopyThresholdM,
   );
 
-  // HorizonMask.leaf in contracts/types.ts is strictly 'on' | 'off'; raw baseline uses 'off' tag
-  // while Observation[] and assumptions explicitly record `leafState: 'unknown'`.
+  // Dual seasonal seeding: emit BOTH leafOnMask ('on') and leafOffMask ('off') from the
+  // lidar surface baseline with per-bin occluder tags + bare-earth terrainElDeg floor,
+  // while preserving combinedMask and terrainMask for backwards compatibility.
   const structuralLeafTag: 'on' | 'off' = leafState === 'on' ? 'on' : 'off';
+
+  const leafOnMask: HorizonMask = {
+    spotId: spot.id,
+    leaf: 'on',
+    binDeg: 1,
+    lo: combinedLoArr.slice(),
+    hi: combinedHiArr.slice(),
+    occluder: occluderArr.slice(),
+    terrainElDeg: terrainElArr.slice(),
+  };
+
+  const leafOffMask: HorizonMask = {
+    spotId: spot.id,
+    leaf: 'off',
+    binDeg: 1,
+    lo: combinedLoArr.slice(),
+    hi: combinedHiArr.slice(),
+    occluder: occluderArr.slice(),
+    terrainElDeg: terrainElArr.slice(),
+  };
 
   const combinedMask: HorizonMask = {
     spotId: spot.id,
@@ -1048,6 +1704,8 @@ export function analyzeSurface(
     binDeg: 1,
     lo: combinedLoArr,
     hi: combinedHiArr,
+    occluder: occluderArr.slice(),
+    terrainElDeg: terrainElArr.slice(),
   };
 
   const terrainMask: HorizonMask = {
@@ -1056,6 +1714,8 @@ export function analyzeSurface(
     binDeg: 1,
     lo: terrainLoArr,
     hi: terrainHiArr,
+    occluder: new Array<OccluderKind>(HORIZON_MASK_BINS).fill('terrain'),
+    terrainElDeg: terrainElArr.slice(),
   };
 
   const dsmLocalMask: HorizonMask = {
@@ -1081,6 +1741,8 @@ export function analyzeSurface(
       binDeg: 1,
       lo: assumedLo,
       hi: assumedHi,
+      occluder: occluderArr.slice(),
+      terrainElDeg: terrainElArr.slice(),
       assumptionsApplied: true,
     };
   }
@@ -1092,6 +1754,8 @@ export function analyzeSurface(
     hEyeM,
     localTilt,
     observations,
+    leafOnMask,
+    leafOffMask,
     combinedMask,
     terrainMask,
     dsmLocalMask,
@@ -1108,6 +1772,8 @@ export function analyzeSurface(
       dtmVerticalErrorM,
       minTerrainDistanceM,
       nearCanopyMinM,
+      structureMaxResidualM,
+      vegetationMinResidualM,
     },
   };
 }

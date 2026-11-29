@@ -10,6 +10,7 @@ import type { HorizonCoverageReport, SeasonViewModel } from './types';
 
 export const DEFAULT_GROWING_SEASON_START_MMDD = '05-01';
 export const DEFAULT_GROWING_SEASON_END_MMDD = '09-30';
+export const MAX_FACTUAL_UNCERTAINTY_H = 2.0;
 
 /**
  * Documented mid-latitude / Great Lakes (PEC, ~44°N) monthly typical-to-clear-sky
@@ -43,10 +44,10 @@ export function formatHoursRange(
 ): string {
   const lo = Math.max(0, range[0]);
   const hi = Math.max(lo, range[1]);
-  if (!forceRange && hi - lo < 0.15) {
+  if (!forceRange && hi - lo <= 0.01) {
     return `${((lo + hi) * 0.5).toFixed(1)} h`;
   }
-  return `${lo.toFixed(1)} – ${hi.toFixed(1)} h`;
+  return `${lo.toFixed(1)}–${hi.toFixed(1)} h`;
 }
 
 export function getTimezoneShortLabel(dateStr: string, tz: string): string {
@@ -62,6 +63,101 @@ export function getTimezoneShortLabel(dateStr: string, tz: string): string {
   }
 }
 
+/** Formats `"HH:MM"` local 24h clock into plain 12-hour rounded hour, e.g. `"10 am"`, `"4 pm"`. */
+export function formatHour12Plain(hhmm: string): string {
+  const [hhRaw, mmRaw] = hhmm.split(':').map(Number);
+  const hh = Number.isFinite(hhRaw) ? hhRaw! : 12;
+  const mm = Number.isFinite(mmRaw) ? mmRaw! : 0;
+  const roundedHour = ((mm >= 30 ? hh + 1 : hh) % 24 + 24) % 24;
+  if (roundedHour === 0) return '12 am';
+  if (roundedHour < 12) return `${roundedHour} am`;
+  if (roundedHour === 12) return '12 pm';
+  return `${roundedHour - 12} pm`;
+}
+
+/**
+ * Extracts up to `maxCount` representative plain clock times (e.g. `["10 am", "4 pm"]`)
+ * directly from contiguous `lit === null` spans in `day.series`.
+ */
+export function extractMissingPhotoClockTimes(
+  series: ReadonlyArray<{ t: string; wM2: number; lit: boolean | null }>,
+  maxCount = 2,
+): string[] {
+  const runs: Array<Array<{ t: string }>> = [];
+  let current: Array<{ t: string }> = [];
+
+  for (const pt of series) {
+    if (pt.lit === null) {
+      current.push({ t: pt.t });
+    } else if (current.length > 0) {
+      runs.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) runs.push(current);
+  if (runs.length === 0) return [];
+
+  const picked: string[] = [];
+  const pushUnique = (hhmm: string) => {
+    const label = formatHour12Plain(hhmm);
+    if (!picked.includes(label)) picked.push(label);
+  };
+
+  if (runs.length === 1) {
+    const run = runs[0]!;
+    if (run.length >= 48 && maxCount >= 2) {
+      // Wide single uncertain span (e.g. sunrise to sunset): pick ~30% and ~70% (~10 am, ~4 pm)
+      pushUnique(run[Math.floor(run.length * 0.3)]!.t);
+      pushUnique(run[Math.floor(run.length * 0.7)]!.t);
+    } else {
+      pushUnique(run[Math.floor(run.length * 0.5)]!.t);
+    }
+    return picked.slice(0, maxCount);
+  }
+
+  // Multiple uncertain spans: pick midpoint of up to `maxCount` longest runs, ordered chronologically
+  const ranked = runs
+    .map((r, idx) => ({ idx, len: r.length, midT: r[Math.floor(r.length / 2)]!.t }))
+    .sort((a, b) => b.len - a.len)
+    .slice(0, maxCount)
+    .sort((a, b) => a.idx - b.idx);
+
+  for (const r of ranked) {
+    pushUnique(r.midT);
+  }
+  return picked.slice(0, maxCount);
+}
+
+export function formatMissingTimesPlain(times: readonly string[]): string {
+  if (times.length === 0) return 'different times of day';
+  if (times.length === 1) return `around ${times[0]!}`;
+  if (times.length === 2) return `around ${times[0]!} or ${times[1]!}`;
+  return `around ${times.slice(0, -1).join(', ')}, or ${times[times.length - 1]!}`;
+}
+
+/**
+ * Derives the two extreme deterministic masks directly from `mask { lo, hi }`:
+ * - `minMask`: every uncertain bin treated as shaded (`lo = hi = mask.hi`)
+ * - `maxMask`: every uncertain bin treated as lit (`lo = hi = mask.lo`)
+ */
+export function deriveExtremeMasks(mask: HorizonMask): {
+  minMask: HorizonMask;
+  maxMask: HorizonMask;
+} {
+  return {
+    minMask: {
+      ...mask,
+      lo: mask.hi.slice(),
+      hi: mask.hi.slice(),
+    },
+    maxMask: {
+      ...mask,
+      lo: mask.lo.slice(),
+      hi: mask.lo.slice(),
+    },
+  };
+}
+
 function classifyHours(hours: number): Exclude<SunCategory, 'uncertain'> {
   if (hours >= 6) return 'full sun';
   if (hours >= 3) return 'part sun';
@@ -70,7 +166,9 @@ function classifyHours(hours: number): Exclude<SunCategory, 'uncertain'> {
 
 function deriveSeasonPlantVerdict(
   directSunH: [number, number],
+  isSeasonTooUncertain: boolean,
   coverage: HorizonCoverageReport,
+  seasonMissingPhotoTimes: readonly string[],
 ): {
   category: SunCategory;
   title: string;
@@ -80,11 +178,19 @@ function deriveSeasonPlantVerdict(
   const cMin = classifyHours(minH);
   const cMax = classifyHours(maxH);
 
+  if (isSeasonTooUncertain) {
+    return {
+      category: 'uncertain',
+      title: `Not enough photos yet: between ${minH.toFixed(1)} and ${maxH.toFixed(1)} h`,
+      detail: `Add a photo taken ${formatMissingTimesPlain(seasonMissingPhotoTimes)} so we can narrow the sun path within 2 hours and give you a reliable plant answer.`,
+    };
+  }
+
   if (!coverage.hasEnoughPhotos && cMin !== cMax) {
     return {
       category: 'uncertain',
-      title: 'Maybe — Need a few more photos to be sure',
-      detail: `Right now this spot could get anywhere from ${minH.toFixed(1)} to ${maxH.toFixed(1)} hours of direct sun per day across May–Sep. Full-sun plants need at least 6 hours most days.`,
+      title: `Almost there: between ${minH.toFixed(1)} and ${maxH.toFixed(1)} h`,
+      detail: `Right now this spot falls near a category line across May–Sep. Add a photo taken ${formatMissingTimesPlain(seasonMissingPhotoTimes)} to pin it down.`,
     };
   }
 
@@ -92,7 +198,7 @@ function deriveSeasonPlantVerdict(
     return {
       category: 'full sun',
       title: 'Yes — Full sun (6+ hours)',
-      detail: `Gets ${formatHoursRange(directSunH, !coverage.hasEnoughPhotos)} of direct sun across the May–Sep growing season — plenty for tomatoes, peppers, and sun-loving flowers.`,
+      detail: `Gets ${formatHoursRange(directSunH, false)} of direct sun across the May–Sep growing season — plenty for tomatoes, peppers, and sun-loving flowers.`,
     };
   }
 
@@ -100,7 +206,7 @@ function deriveSeasonPlantVerdict(
     return {
       category: 'shade',
       title: 'No — Shade (under 3 hours)',
-      detail: `Gets ${formatHoursRange(directSunH, !coverage.hasEnoughPhotos)} of direct sun across May–Sep. Best for shade plants like hostas, ferns, or leafy greens.`,
+      detail: `Gets ${formatHoursRange(directSunH, false)} of direct sun across May–Sep. Best for shade plants like hostas, ferns, or leafy greens.`,
     };
   }
 
@@ -108,15 +214,15 @@ function deriveSeasonPlantVerdict(
     return {
       category: 'part sun',
       title: 'Part sun (3–6 hours)',
-      detail: `Gets ${formatHoursRange(directSunH, !coverage.hasEnoughPhotos)} of direct sun across May–Sep — a bit light for fruiting full-sun crops, great for herbs, lettuce, and part-sun perennials.`,
+      detail: `Gets ${formatHoursRange(directSunH, false)} of direct sun across May–Sep — a bit light for fruiting full-sun crops, great for herbs, lettuce, and part-sun perennials.`,
     };
   }
 
-  // Known mask (enough photos) with a genuine seasonal swing between spring/summer/fall
+  // Known mask (uncertainty <= 2 h) with genuine spring/summer/fall seasonal swing
   return {
     category: 'uncertain',
     title: maxH >= 6 ? 'Part-season sun (varies by month)' : 'Borderline part sun / shade',
-    detail: `Sun changes across the growing season from ${minH.toFixed(1)} h to ${maxH.toFixed(1)} h per day. Check the monthly dates below before planting heat-loving crops.`,
+    detail: `Sun changes naturally across the growing season from ${minH.toFixed(1)} h to ${maxH.toFixed(1)} h per day. Check the monthly dates below before planting heat-loving crops.`,
   };
 }
 
@@ -144,7 +250,8 @@ export function selectMaskForDate(
 
 /**
  * Builds the complete Season-first Result Card view model strictly from `/src/engine`
- * outputs (`seasonSummary`, `evaluateDay`, `svf`) and `evaluateSeasonMaskCoverage`.
+ * outputs (`seasonSummary`, `evaluateDay`, `svf`), deriving exact min/max bounds from
+ * `minMask` (all uncertain bins shaded) and `maxMask` (all uncertain bins lit).
  */
 export function buildSeasonViewModel(
   spot: Spot,
@@ -175,7 +282,12 @@ export function buildSeasonViewModel(
   );
 
   const season = seasonSummary(spot, seasonMask, seasonFromDate, seasonToDate);
-  const rawDay: DayResult = evaluateDay(representativeDate, spot, dayMask);
+  const { minMask, maxMask } = deriveExtremeMasks(dayMask);
+
+  const rawDay = evaluateDay(representativeDate, spot, dayMask);
+  const rawDayMin = evaluateDay(representativeDate, spot, minMask);
+  const rawDayMax = evaluateDay(representativeDate, spot, maxMask);
+
   const coverage = evaluateSeasonMaskCoverage(spot, seasonMask, {
     fromDate: seasonFromDate,
     toDate: seasonToDate,
@@ -183,39 +295,99 @@ export function buildSeasonViewModel(
 
   const dayClearnessKt =
     options.clearnessRatioOverride ?? getMonthlyClearnessRatio(representativeDate);
-  const dayTypicalEnergyKWhM2 = Number(
-    (rawDay.energyKWhM2.clear * dayClearnessKt).toFixed(2),
-  );
-  const dayTypicalDliMol = Number(
-    ((rawDay.dliMol ?? 0) * dayClearnessKt).toFixed(1),
-  );
 
-  const day: DayResult = {
-    ...rawDay,
+  const scaleDay = (d: DayResult): DayResult => ({
+    ...d,
     energyKWhM2: {
-      clear: rawDay.energyKWhM2.clear,
-      typical: dayTypicalEnergyKWhM2,
+      clear: d.energyKWhM2.clear,
+      typical: Number((d.energyKWhM2.clear * dayClearnessKt).toFixed(2)),
     },
-  };
+  });
+
+  const day = scaleDay(rawDay);
+  const dayMin = scaleDay(rawDayMin);
+  const dayMax = scaleDay(rawDayMax);
+
+  const dayRangeWidthH = Math.max(0, day.directSunH[1] - day.directSunH[0]);
+  const isDayTooUncertain = dayRangeWidthH > MAX_FACTUAL_UNCERTAINTY_H;
+
+  // Measure mask-driven uncertainty across the season (separate from natural Jun-vs-Sep day length).
+  const seasonRangeWidthH = Math.max(0, season.directSunH[1] - season.directSunH[0]);
+  const seasonCheckDates = [
+    seasonFromDate,
+    `${year}-06-21`,
+    `${year}-08-01`,
+    seasonToDate,
+  ];
+  let seasonMaskUncertaintyH = dayRangeWidthH;
+  let seasonMissingPhotoTimes = extractMissingPhotoClockTimes(day.series);
+  for (const checkDate of seasonCheckDates) {
+    const checkMask = selectMaskForDate(
+      checkDate,
+      leafOnMask,
+      leafOffMask,
+      '05-20',
+      '10-20',
+      options.forceLeaf,
+    );
+    const checkRes = evaluateDay(checkDate, spot, checkMask);
+    const span = Math.max(0, checkRes.directSunH[1] - checkRes.directSunH[0]);
+    if (span > seasonMaskUncertaintyH) {
+      seasonMaskUncertaintyH = span;
+      if (seasonMissingPhotoTimes.length === 0) {
+        seasonMissingPhotoTimes = extractMissingPhotoClockTimes(checkRes.series);
+      }
+    }
+  }
+  const isSeasonTooUncertain = seasonMaskUncertaintyH > MAX_FACTUAL_UNCERTAINTY_H;
+
+  const missingPhotoTimes = extractMissingPhotoClockTimes(day.series);
+  if (seasonMissingPhotoTimes.length === 0) {
+    seasonMissingPhotoTimes = missingPhotoTimes;
+  }
+
+  const dayMinTypicalEnergyKWhM2 = Number(
+    (dayMin.energyKWhM2.clear * dayClearnessKt).toFixed(2),
+  );
+  const dayMaxTypicalEnergyKWhM2 = Number(
+    (dayMax.energyKWhM2.clear * dayClearnessKt).toFixed(2),
+  );
+  const dayMinTypicalDliMol = Number(((dayMin.dliMol ?? 0) * dayClearnessKt).toFixed(1));
+  const dayMaxTypicalDliMol = Number(((dayMax.dliMol ?? 0) * dayClearnessKt).toFixed(1));
 
   const svfValue = svf(dayMask);
   const skyVisiblePct = Math.round(svfValue * 100);
-  const seasonHasUncertainty =
-    !coverage.hasEnoughPhotos || season.directSunH[1] - season.directSunH[0] >= 0.15;
-  const dayHasUncertainty =
-    day.directSunH[1] - day.directSunH[0] >= 0.15 ||
-    day.series.some((s) => s.lit === null);
+  const seasonHasUncertainty = !coverage.hasEnoughPhotos || seasonRangeWidthH > 0.01;
+  const dayHasUncertainty = dayRangeWidthH > 0.01 || day.series.some((s) => s.lit === null);
 
-  const verdict = deriveSeasonPlantVerdict(season.directSunH, coverage);
+  const verdict = deriveSeasonPlantVerdict(
+    season.directSunH,
+    isSeasonTooUncertain,
+    coverage,
+    seasonMissingPhotoTimes,
+  );
 
   return {
     spot,
     season,
     representativeDate,
     day,
-    dayTypicalEnergyKWhM2,
+    dayMin,
+    dayMax,
+    dayRangeWidthH,
+    isDayTooUncertain,
+    seasonRangeWidthH,
+    seasonMaskUncertaintyH,
+    isSeasonTooUncertain,
+    missingPhotoTimes,
+    seasonMissingPhotoTimes,
+    dayTypicalEnergyKWhM2: dayMaxTypicalEnergyKWhM2,
+    dayMinTypicalEnergyKWhM2,
+    dayMaxTypicalEnergyKWhM2,
     dayClearnessKt,
-    dayTypicalDliMol,
+    dayTypicalDliMol: dayMaxTypicalDliMol,
+    dayMinTypicalDliMol,
+    dayMaxTypicalDliMol,
     skyVisiblePct,
     svfValue,
     seasonHasUncertainty,

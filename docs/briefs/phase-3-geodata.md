@@ -20,10 +20,18 @@
 
 ## Step 2 (After Coverage Sign-Off): Implementation Scope
 
-### A. Geodata Surface Ray-Marcher (`/src/geodata`, `/tools/geo`)
-- Offline tile processor in `/tools/geo` (Python or Node allowed; raw GeoTIFF tiles stay in gitignored `data/geodata/`, never committed; app consumes only small precomputed/fetched masks).
-- `maskFromSurface(spot, dsm, dtm, radiusM = 100, hEyeM)`: ray-marches 0–359° at 1° bins, emitting `geodata` `Observation[]` with uncertainty intervals from pixel resolution (1 m) and map-tapped spot error (±2 m).
-- Where Google Solar API hourly shade is available: decode hourly shade raster (`bit (day-1)` of band `hour` in raster `month-1`) and report % of hours matching our engine on the 3 test spots.
+### A. Geodata Surface Ray-Marcher & Validation (`/src/geodata`, `/tools/geo`)
+- **Flight dates & leaf state:** Extract actual acquisition start/end flight dates from `NRCAN-FHIMP_PICAI_Quinte_Belleville_UTM18_2022` project metadata (e.g., `coverage.gpkg` / NRCan catalogue). If exact flight dates cannot be verified, set `leaf: 'unknown'` (never guess). Label any leaf-on crown envelope and 2022→2026+ growth margins explicitly as **assumptions**, not facts.
+- **Two-zone horizon radius (100 m DSM + 2 km DTM terrain):**
+  - Offline HTTP Range COG extractor in `/tools/geo` (raw windows stay in gitignored `data/geodata/`, never committed; reproject `EPSG:3979` → true-north UTM 18N / local ENU to eliminate the `~16.14°` grid convergence; app consumes only small precomputed/fetched masks).
+  - `maskFromSurface`: ray-march the **1 m DSM out to 100 m** (local trees/forest/buildings), then ray-march the **DTM** (1 m DTM or 2 m mosaic) **out to 2 km** for surrounding terrain (capturing the nearby Glenora bluff / Lake on the Mountain escarpment).
+  - Emit `geodata` `Observation[]` per 1° azimuth with uncertainty from pixel resolution (1 m) and map-tapped spot error (±2 m), AND **report the terrain-only horizon per spot separately** alongside the combined horizon.
+- **Sanity outputs (for `north-edge`, `south-edge`, `middle` — keeping exact coordinates gitignored):**
+  1. Canopy-height (`DSM − DTM`) histogram within 100 m of each spot.
+  2. Horizon mask plot per spot (azimuth `0°–359°` vs elevation `°`, overlaying terrain-only vs combined DSM+terrain; N and S forest should visibly dominate).
+  3. Predicted sun-arrive and sun-leave times for each spot across the **next 7 days** (computed via `/src/engine`).
+- **Observed vs predicted validation tool:** Lightweight local tool (e.g. CLI + small UI/page backed by gitignored `data/ground-truth.json`) to enter observed clear-day sun-arrive and sun-leave times per spot and report **predicted-vs-observed error in minutes**.
+- Where Google Solar API hourly shade is available (optional, behind `GOOGLE_SOLAR_API_KEY`): decode hourly shade raster (`bit (day-1)` of band `hour` in raster `month-1`) and report % of hours matching our engine on the 3 test spots.
 
 ### B. Result Card, Prior Fusion & Performance Upgrades (`/src/analysis`, `/src/engine`, root `npm run bench`)
 1. **Lidar prior fusion & plain-language source attribution:** When a lidar prior exists, use it to fill uncertain bins and refine with photos; under `Details`, explain in plain words which parts of the result came from **lidar** vs **photos** (never overwrite a high-confidence photo observation silently without clear reconciliation).

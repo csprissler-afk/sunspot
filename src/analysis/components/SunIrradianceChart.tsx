@@ -2,6 +2,7 @@ import type { DayResult } from '@contracts/types';
 
 export type SunIrradianceChartProps = {
   day: DayResult;
+  dayMax?: DayResult;
   tzLabel: string;
 };
 
@@ -10,12 +11,18 @@ type SeriesPoint = {
   minOfDay: number;
   wM2: number;
   lit: boolean | null;
+  isDaytime: boolean;
 };
 
 type BandRun = {
   startMin: number;
   endMin: number;
   lit: boolean | null;
+};
+
+type CurveSegment = {
+  d: string;
+  lit: boolean;
 };
 
 function parseHHMMToMinutes(t: string): number {
@@ -25,8 +32,7 @@ function parseHHMMToMinutes(t: string): number {
 }
 
 function buildBands(points: readonly SeriesPoint[]): BandRun[] {
-  // Only shade daytime bands where sun strength > 0 or lit is true/null
-  const daytime = points.filter((p) => p.wM2 > 1 || p.lit === true || p.lit === null);
+  const daytime = points.filter((p) => p.isDaytime);
   if (daytime.length === 0) return [];
 
   const runs: BandRun[] = [];
@@ -38,7 +44,7 @@ function buildBands(points: readonly SeriesPoint[]): BandRun[] {
 
   for (let i = 1; i < daytime.length; i++) {
     const p = daytime[i]!;
-    if (p.lit === cur.lit && p.minOfDay - cur.endMin <= 10) {
+    if (p.lit === cur.lit && p.minOfDay <= cur.endMin + 1) {
       cur.endMin = p.minOfDay + 5;
     } else {
       runs.push(cur);
@@ -55,16 +61,28 @@ function buildBands(points: readonly SeriesPoint[]): BandRun[] {
 
 /**
  * Accessible Okabe–Ito SVG irradiance chart (`W/m²` vs local clock time).
- * Uses `>= 2 px` strokes plus distinct `<pattern>` fills and text labels so
- * sunlit, shaded, and uncertain intervals remain distinguishable in 100% greyscale.
+ * Plots the curve ONLY where `lit === true` or `lit === false`; `lit === null`
+ * intervals show the hatched uncertain band alone with ZERO curve segments.
  */
-export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
-  const points: SeriesPoint[] = day.series.map((s) => ({
-    t: s.t,
-    minOfDay: parseHHMMToMinutes(s.t),
-    wM2: s.wM2,
-    lit: s.lit,
-  }));
+export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartProps) {
+  const points: SeriesPoint[] = day.series.map((s, i) => {
+    const maxSeriesWM2 = dayMax?.series[i]?.wM2;
+    const plotWM2 =
+      s.lit === true
+        ? (maxSeriesWM2 ?? s.wM2)
+        : s.lit === false
+          ? s.wM2
+          : 0;
+    const isDaytime =
+      s.lit === true || s.lit === null || s.wM2 > 0 || (maxSeriesWM2 ?? 0) > 0;
+    return {
+      t: s.t,
+      minOfDay: parseHHMMToMinutes(s.t),
+      wM2: plotWM2,
+      lit: s.lit,
+      isDaytime,
+    };
+  });
 
   const W = 560;
   const H = 220;
@@ -75,7 +93,7 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const activePoints = points.filter((p) => p.wM2 > 0 || p.lit === true || p.lit === null);
+  const activePoints = points.filter((p) => p.isDaytime);
   const minX =
     activePoints.length > 0
       ? Math.max(0, Math.floor(activePoints[0]!.minOfDay / 60) * 60 - 30)
@@ -86,7 +104,11 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
       : 21 * 60;
   const xSpan = Math.max(120, maxX - minX);
 
-  const rawMaxY = points.reduce((m, p) => (p.wM2 > m ? p.wM2 : m), 200);
+  const plottedKnown = activePoints.filter((p) => p.lit !== null);
+  const rawMaxY =
+    plottedKnown.length > 0
+      ? plottedKnown.reduce((m, p) => (p.wM2 > m ? p.wM2 : m), 200)
+      : 1000;
   const maxY = Math.ceil(rawMaxY / 200) * 200;
 
   const toX = (minOfDay: number) =>
@@ -96,30 +118,55 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
 
   const bands = buildBands(points);
 
-  // Split curve into solid (known) vs dashed (uncertain lit === null) segments
-  const curveSegments: Array<{ d: string; uncertain: boolean }> = [];
+  // Split curve strictly across known (`lit === true | false`) daytime points;
+  // break completely whenever `lit === null` or `!isDaytime`.
+  const curveSegments: CurveSegment[] = [];
   const visiblePoints = points.filter(
     (p) => p.minOfDay >= minX && p.minOfDay <= maxX,
   );
-  if (visiblePoints.length > 1) {
-    let segUncertain = visiblePoints[0]!.lit === null;
-    let d = `M ${toX(visiblePoints[0]!.minOfDay).toFixed(1)} ${toY(visiblePoints[0]!.wM2).toFixed(1)}`;
-    for (let i = 1; i < visiblePoints.length; i++) {
-      const p = visiblePoints[i]!;
-      const pUnc = p.lit === null;
-      const x = toX(p.minOfDay).toFixed(1);
-      const y = toY(p.wM2).toFixed(1);
-      if (pUnc !== segUncertain) {
-        d += ` L ${x} ${y}`;
-        curveSegments.push({ d, uncertain: segUncertain });
-        segUncertain = pUnc;
-        d = `M ${x} ${y}`;
-      } else {
-        d += ` L ${x} ${y}`;
-      }
+  let activeLit: boolean | null = null;
+  let activeRun: SeriesPoint[] = [];
+
+  const flushRun = () => {
+    if (activeLit === null || activeRun.length === 0) {
+      activeRun = [];
+      activeLit = null;
+      return;
     }
-    curveSegments.push({ d, uncertain: segUncertain });
+    if (activeRun.length === 1) {
+      const only = activeRun[0]!;
+      const x1 = toX(only.minOfDay).toFixed(1);
+      const x2 = toX(only.minOfDay + 3).toFixed(1);
+      const y = toY(only.wM2).toFixed(1);
+      curveSegments.push({ d: `M ${x1} ${y} L ${x2} ${y}`, lit: activeLit });
+    } else {
+      const d = activeRun
+        .map((pt, idx) => {
+          const cmd = idx === 0 ? 'M' : 'L';
+          return `${cmd} ${toX(pt.minOfDay).toFixed(1)} ${toY(pt.wM2).toFixed(1)}`;
+        })
+        .join(' ');
+      curveSegments.push({ d, lit: activeLit });
+    }
+    activeRun = [];
+    activeLit = null;
+  };
+
+  for (const p of visiblePoints) {
+    if (!p.isDaytime || p.lit === null) {
+      flushRun();
+      continue;
+    }
+    if (activeLit === null || activeLit === p.lit) {
+      activeLit = p.lit;
+      activeRun.push(p);
+    } else {
+      flushRun();
+      activeLit = p.lit;
+      activeRun.push(p);
+    }
   }
+  flushRun();
 
   const xTicks: number[] = [];
   const firstTickHr = Math.ceil(minX / 120) * 2;
@@ -128,13 +175,21 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
   }
   const yTicks = [0, Math.round(maxY / 2), maxY];
 
+  const hasUncertain = bands.some((b) => b.lit === null);
+  const svgAriaLabel =
+    curveSegments.length === 0
+      ? `Sun availability across ${day.date} in ${tzLabel}: needs more photos before sunlight strength can be plotted.`
+      : hasUncertain
+        ? `Sunlight strength across ${day.date} in ${tzLabel} for confirmed sun and shade periods.`
+        : `Sunlight strength across ${day.date} in ${tzLabel}, peaking at ${Math.round((dayMax ?? day).peakWM2)} watts per square meter.`;
+
   return (
     <div className="analysis-chart-wrap">
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
         role="img"
-        aria-label={`Sunlight strength across ${day.date} in ${tzLabel}, peaking at ${Math.round(day.peakWM2)} watts per square meter`}
+        aria-label={svgAriaLabel}
         style={{ display: 'block', height: 'auto' }}
       >
         <defs>
@@ -201,7 +256,9 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
                 width={bw}
                 height={plotH}
                 fill={fillPat}
-                data-band-kind={band.lit === true ? 'sun' : band.lit === false ? 'shade' : 'uncertain'}
+                data-band-kind={band.lit === true ? 'lit' : band.lit === false ? 'shaded' : 'uncertain'}
+                data-x-start={x1.toFixed(1)}
+                data-x-end={(x1 + bw).toFixed(1)}
               />
               <line
                 x1={x1}
@@ -300,7 +357,7 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
           );
         })}
 
-        {/* Main light curve >= 2 px */}
+        {/* Main light curve ONLY where lit === true or lit === false (zero paths in uncertain bands) */}
         {curveSegments.map((seg, i) => (
           <path
             key={`seg-${i}`}
@@ -310,7 +367,7 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
             strokeWidth="2.5"
             strokeLinecap="round"
             strokeLinejoin="round"
-            strokeDasharray={seg.uncertain ? '6 4' : undefined}
+            data-segment-lit={String(seg.lit)}
           />
         ))}
 
@@ -354,7 +411,7 @@ export function SunIrradianceChart({ day, tzLabel }: SunIrradianceChartProps) {
           <svg width="20" height="14" aria-hidden="true">
             <rect width="20" height="14" fill="url(#sunspot-pat-uncertain)" stroke="#000000" strokeWidth="1.5" />
           </svg>
-          <span>? Uncertain (dashed line)</span>
+          <span>? Uncertain (needs photo — no curve)</span>
         </span>
       </div>
     </div>

@@ -56,6 +56,31 @@ function makeBlankTestRgb(): RgbImageData {
   return { width: w, height: h, data };
 }
 
+function assertNoCurveInUncertainBands(svg: SVGSVGElement): void {
+  const uncertainRects = Array.from(
+    svg.querySelectorAll('rect[data-band-kind="uncertain"]'),
+  ).map((r) => ({
+    x1: Number(r.getAttribute('data-x-start')),
+    x2: Number(r.getAttribute('data-x-end')),
+  }));
+  const curvePaths = Array.from(svg.querySelectorAll('path[data-segment-lit]'));
+  for (const p of curvePaths) {
+    expect(Number(p.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2);
+    const d = p.getAttribute('d') ?? '';
+    const coords = Array.from(d.matchAll(/[ML]\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g)).map(
+      (m) => Number(m[1]),
+    );
+    expect(coords.length).toBeGreaterThan(0);
+    const segMin = Math.min(...coords);
+    const segMax = Math.max(...coords);
+    for (const band of uncertainRects) {
+      // Strictly no interior overlap between plotted curve and uncertain band
+      const overlapsInterior = segMax > band.x1 + 0.5 && segMin < band.x2 - 0.5;
+      expect(overlapsInterior).toBe(false);
+    }
+  }
+}
+
 describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
   afterEach(() => {
     document.body.innerHTML = '';
@@ -176,14 +201,15 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
       seeResultsBtn!.click();
     });
 
-    // SCREEN 3: Season-first Result Card
+    // SCREEN 3: Season-first Result Card (2 photos -> wide uncertainty > 2 h -> honest guidance, no fake single-day energy)
     expect(container.textContent).toContain('Can I plant a full-sun plant here?');
     expect(container.textContent).toContain('Growing season (May–Sep)');
-    expect(container.textContent).toContain('Clear day (max possible)');
-    expect(container.textContent).toContain('Typical day (est., monthly average)');
-    expect(container.textContent).toContain('kWh/m²');
-    expect(container.textContent).toContain('W/m²');
-    expect(container.textContent).toContain('DLI');
+    expect(container.textContent).toContain('Not enough photos yet: between');
+    expect(container.textContent).toContain('Add a photo taken around');
+    expect(container.textContent).toContain(
+      "Daily energy and peak light will appear once more photos narrow today's sun range to 2 hours or less.",
+    );
+    expect(container.textContent).not.toContain('No direct sun reaches the spot on this date.');
 
     // Main path (outside closed <details>) must contain zero banned jargon
     const detailsEl = container.querySelector<HTMLDetailsElement>('details.analysis-details');
@@ -195,17 +221,14 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
       /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI)\b/i,
     );
 
-    // SVG Okabe-Ito greyscale-safe checks: >= 2 px curve & axes, <pattern> fills + text labels
+    // SVG Okabe-Ito greyscale-safe checks: <pattern> fills + legend + zero curves in uncertain bands
     const svg = container.querySelector('svg');
     expect(svg).not.toBeNull();
     expect(svg!.querySelector('#sunspot-pat-sun')).not.toBeNull();
     expect(svg!.querySelector('#sunspot-pat-shade')).not.toBeNull();
     expect(svg!.querySelector('#sunspot-pat-uncertain')).not.toBeNull();
-    const curvePaths = Array.from(svg!.querySelectorAll('path'));
-    expect(curvePaths.length).toBeGreaterThan(0);
-    for (const p of curvePaths) {
-      expect(Number(p.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2);
-    }
+    expect(container.textContent).toContain('? Uncertain (needs photo — no curve)');
+    assertNoCurveInUncertainBands(svg!);
 
     // Details contains leaf schedule override + opt-in Gemini toggle + SVF
     expect(detailsEl!.textContent).toContain('May 20 – Oct 20');
@@ -266,7 +289,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
       heightAboveGroundM: 0,
     };
 
-    // Unnarrowed [0, 90] mask -> intervals = [], directSunH = [0.0, 15.4]
+    // Empty [0, 90] mask -> wide uncertainty (> 2 h), hides energy tiles, zero curve paths
     const emptyMask = createEmptyHorizonMask(spot.id, 'on');
     const uncertainVm = buildSeasonViewModel(spot, emptyMask, emptyMask, {
       year: 2026,
@@ -279,67 +302,108 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(
-        createElement(SunResultCard, {
-          viewModel: uncertainVm,
-          analyzedPhotos: [],
-          leafConfig: { mode: 'pec-default' },
-          selectedDate: '2026-06-21',
-          heightAboveGroundM: 0,
-          onChangeDate: () => {},
-          onChangeLeafConfig: () => {},
-          onChangeHeightM: () => {},
-          onRunGemini: async () => {},
-          geminiBusy: false,
-          onAddMorePhotos: () => {},
-          onAdjustSpotTap: () => {},
-          onStartOver: () => {},
-        }),
-      );
-    });
+    const renderVm = async (vm: ReturnType<typeof buildSeasonViewModel>) => {
+      await act(async () => {
+        root.render(
+          createElement(SunResultCard, {
+            viewModel: vm,
+            analyzedPhotos: [],
+            leafConfig: { mode: 'pec-default' },
+            selectedDate: '2026-06-21',
+            heightAboveGroundM: 0,
+            onChangeDate: () => {},
+            onChangeLeafConfig: () => {},
+            onChangeHeightM: () => {},
+            onRunGemini: async () => {},
+            geminiBusy: false,
+            onAddMorePhotos: () => {},
+            onAdjustSpotTap: () => {},
+            onStartOver: () => {},
+          }),
+        );
+      });
+    };
 
-    expect(container.textContent).not.toContain(
-      'No direct sun reaches the spot on this date.',
-    );
+    // 1. Empty [0, 90] mask
+    await renderVm(uncertainVm);
+    expect(container.textContent).not.toContain('No direct sun reaches the spot on this date.');
+    expect(container.textContent).toContain('Not enough photos yet: between 0.0 and 15.4 h');
+    expect(container.textContent).toContain('Add a photo taken around');
     expect(container.textContent).toContain(
-      "Exact sun arrival and departure times aren't narrowed down yet",
+      "Daily energy and peak light will appear once more photos narrow today's sun range to 2 hours or less.",
     );
+    expect(container.querySelectorAll('svg path[data-segment-lit]')).toHaveLength(0);
+    expect(container.querySelectorAll('svg rect[data-band-kind="uncertain"]').length).toBeGreaterThan(0);
 
-    // Confirmed full shade all day -> intervals = [], directSunH = [0, 0]
+    // 2. Wide uncertainty (> 2 h) with confirmed afternoon lit segment
+    const wideMask = createEmptyHorizonMask(spot.id, 'on');
+    for (let a = 220; a < 360; a++) {
+      wideMask.lo[a] = 0;
+      wideMask.hi[a] = 0;
+    }
+    const wideVm = buildSeasonViewModel(spot, wideMask, wideMask, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+    });
+    await renderVm(wideVm);
+    expect(container.textContent).toContain('Not enough photos yet: between');
+    expect(container.textContent).toContain(
+      "Daily energy and peak light will appear once more photos narrow today's sun range to 2 hours or less.",
+    );
+    expect(container.querySelectorAll('svg path[data-segment-lit="true"]').length).toBeGreaterThan(0);
+    assertNoCurveInUncertainBands(container.querySelector('svg')!);
+
+    // 3. Narrow uncertainty (<= 2 h): min-max energy/peak/DLI ranges shown, curve breaks on uncertain band
+    const narrowMask = createEmptyHorizonMask(spot.id, 'on');
+    narrowMask.lo.fill(0);
+    narrowMask.hi.fill(0);
+    for (let a = 255; a <= 272; a++) {
+      narrowMask.lo[a] = 0;
+      narrowMask.hi[a] = 60;
+    }
+    const narrowVm = buildSeasonViewModel(spot, narrowMask, narrowMask, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+    });
+    await renderVm(narrowVm);
+    expect(container.textContent).toContain('Between ');
+    expect(container.textContent).toContain('Clear day (min–max range)');
+    expect(container.textContent).toContain('Typical day (est., monthly average)');
+    expect(container.textContent).toContain('kWh/m²');
+    expect(container.textContent).toContain('W/m²');
+    expect(container.textContent).toContain('mol/m²/day');
+    assertNoCurveInUncertainBands(container.querySelector('svg')!);
+
+    // 4. Fully narrowed open sun
+    const openMask = createEmptyHorizonMask(spot.id, 'on');
+    openMask.lo.fill(0);
+    openMask.hi.fill(0);
+    const openVm = buildSeasonViewModel(spot, openMask, openMask, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+    });
+    await renderVm(openVm);
+    expect(container.textContent).toContain('Yes — Full sun (6+ hours)');
+    expect(container.textContent).toContain('Clear day (max possible)');
+    expect(container.textContent).toContain('Sun arrives');
+    expect(container.querySelectorAll('svg rect[data-band-kind="uncertain"]')).toHaveLength(0);
+    expect(container.querySelectorAll('svg path[data-segment-lit="true"]').length).toBeGreaterThan(0);
+
+    // 5. Confirmed full shade all day (75° wall > 69.4° max solar elevation) -> intervals = [], directSunH = [0, 0]
     const fullShadeMask = createEmptyHorizonMask(spot.id, 'on');
-    fullShadeMask.lo.fill(89);
-    fullShadeMask.hi.fill(90);
+    fullShadeMask.lo.fill(75);
+    fullShadeMask.hi.fill(75);
     const shadeVm = buildSeasonViewModel(spot, fullShadeMask, fullShadeMask, {
       year: 2026,
       representativeDate: '2026-06-21',
     });
     expect(shadeVm.day.intervals).toHaveLength(0);
     expect(shadeVm.day.directSunH[1]).toBe(0);
-
-    await act(async () => {
-      root.render(
-        createElement(SunResultCard, {
-          viewModel: shadeVm,
-          analyzedPhotos: [],
-          leafConfig: { mode: 'pec-default' },
-          selectedDate: '2026-06-21',
-          heightAboveGroundM: 0,
-          onChangeDate: () => {},
-          onChangeLeafConfig: () => {},
-          onChangeHeightM: () => {},
-          onRunGemini: async () => {},
-          geminiBusy: false,
-          onAddMorePhotos: () => {},
-          onAdjustSpotTap: () => {},
-          onStartOver: () => {},
-        }),
-      );
-    });
-
-    expect(container.textContent).toContain(
-      'No direct sun reaches the spot on this date.',
-    );
+    await renderVm(shadeVm);
+    expect(container.textContent).toContain('No — Shade (under 3 hours)');
+    expect(container.textContent).toContain('No direct sun reaches the spot on this date.');
+    expect(container.querySelectorAll('svg rect[data-band-kind="uncertain"]')).toHaveLength(0);
+    expect(container.querySelectorAll('svg path[data-segment-lit="false"]').length).toBeGreaterThan(0);
 
     await act(async () => {
       root.unmount();

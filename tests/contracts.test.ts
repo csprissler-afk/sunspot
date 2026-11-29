@@ -4,6 +4,7 @@ import {
   type DayResult,
   type HorizonMask,
   type Observation,
+  type OccluderKind,
   type Spot,
 } from '../contracts/types';
 import pictonFixture from '../contracts/fixtures/picton_reference.json';
@@ -60,5 +61,52 @@ describe('contracts & reference fixtures', () => {
     expect(pictonFixture.solar_position.length).toBeGreaterThanOrEqual(10);
     expect(pictonFixture.daily).toHaveLength(3);
     expect(pictonFixture.scenarios).toHaveLength(2);
+  });
+
+  it('supports optional Phase 3B tilt and occluder fields while staying backwards compatible', () => {
+    const tiltedSpot: Spot = {
+      id: 'tilted-spot',
+      lat: pictonFixture.site.lat,
+      lon: pictonFixture.site.lon,
+      tz: pictonFixture.site.tz,
+      heightAboveGroundM: 0.4,
+      slopeDeg: 10,
+      aspectDeg: 180,
+    };
+
+    const occluder: OccluderKind[] = Array.from({ length: HORIZON_MASK_BINS }, (_, i) =>
+      i < 90 ? 'terrain' : i < 180 ? 'vegetation' : i < 270 ? 'structure' : 'unknown',
+    );
+    const terrainElDeg = Array.from({ length: HORIZON_MASK_BINS }, () => 5);
+
+    const mask: HorizonMask = {
+      spotId: tiltedSpot.id,
+      leaf: 'off',
+      binDeg: 1,
+      lo: Array.from({ length: HORIZON_MASK_BINS }, () => 20),
+      hi: Array.from({ length: HORIZON_MASK_BINS }, () => 25),
+      occluder,
+      terrainElDeg,
+    };
+
+    const geoObs: Observation = {
+      spotId: tiltedSpot.id,
+      utc: '2026-10-15T16:00:00Z',
+      sunAzDeg: 180,
+      sunElDeg: 22.5,
+      kind: 'geodata',
+      maskElDeg: 22.5,
+      azRangeDeg: [180, 180],
+      confidence: 0.8,
+      leaf: 'unknown',
+      source: { dataset: 'HRDEM-1m' },
+      occluder: 'vegetation',
+      terrainElDeg: 5,
+    };
+
+    expect(tiltedSpot.slopeDeg).toBe(10);
+    expect(mask.occluder).toHaveLength(360);
+    expect(mask.terrainElDeg).toHaveLength(360);
+    expect(geoObs.occluder).toBe('vegetation');
   });
 });

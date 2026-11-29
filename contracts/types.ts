@@ -21,11 +21,17 @@ export type Spot = {
   elevM?: number;
   tz: string;
   heightAboveGroundM: number;
+  /** Local ground slope in degrees (0 = flat). Ignored unless aspectDeg is also set. */
+  slopeDeg?: number;
+  /** Downhill aspect azimuth in degrees (0 = north, clockwise: 90 = east, 180 = south, 270 = west). */
+  aspectDeg?: number;
 };
 
 export type ObservationKind = 'lit' | 'shaded' | 'edgeSample' | 'skyScan' | 'geodata';
 
 export type LeafState = 'on' | 'off' | 'unknown';
+
+export type OccluderKind = 'terrain' | 'vegetation' | 'structure' | 'unknown';
 
 export type Observation = {
   spotId: string;
@@ -38,6 +44,10 @@ export type Observation = {
   confidence: number; // 0–1
   leaf: LeafState;
   source: { photoId?: string; dataset?: string };
+  /** Dominant occluder class for this observation; only 'vegetation' may transmit in leaf-off. */
+  occluder?: OccluderKind;
+  /** Bare-earth terrain elevation angle floor (degrees) at this azimuth, when known. */
+  terrainElDeg?: number;
 };
 
 export type HorizonMask = {
@@ -46,6 +56,10 @@ export type HorizonMask = {
   binDeg: 1;
   lo: number[]; // length 360
   hi: number[]; // length 360
+  /** Optional length-360 occluder class per 1° bin. Only 'vegetation' may transmit in leaf-off. */
+  occluder?: OccluderKind[];
+  /** Optional length-360 bare-earth terrain horizon floor (degrees) per 1° bin. */
+  terrainElDeg?: number[];
 };
 
 export type SunCategory = 'full sun' | 'part sun' | 'shade' | 'uncertain';

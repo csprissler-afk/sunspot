@@ -5,11 +5,19 @@ import {
   type Observation,
   type Spot,
 } from '../../contracts/types.ts';
-import { enuToEpsg3979, latLonToEnu } from './crs.ts';
+import {
+  enuToEpsg3979,
+  enuToLatLon,
+  epsg3979ToEnu,
+  latLonToEnu,
+} from './crs.ts';
 import type {
   AzimuthHorizonBin,
   CanopyHeightSummary,
   DominantHorizonZone,
+  LocalTerrainTilt,
+  LowCanopySearchOptions,
+  LowCanopySnapResult,
   MaskFromSurfaceOptions,
   SurfaceAnalysisResult,
   SurfaceGrid,
@@ -20,6 +28,10 @@ const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 /** Effective Earth radius (m) with standard k ≈ 1/7 atmospheric refraction. */
 const EFFECTIVE_EARTH_RADIUS_M = 7_430_000;
+const DEFAULT_H_EYE_M = 0.4;
+const DEFAULT_MIN_TERRAIN_DIST_M = 3.0;
+const DEFAULT_NEAR_CANOPY_MIN_M = 1.5;
+const DEFAULT_TILT_RADIUS_M = 5.0;
 
 const DEFAULT_ASSUMPTIONS: SurfacePriorAssumptions = {
   assumedLeafOnCrownExtraM: 0,
@@ -131,6 +143,364 @@ export function sampleSurfaceAtEnuOffset(
   }
   if (wSum <= 0) return null;
   return sum / wSum;
+}
+
+function sampleDtm3x3Mean(
+  dtm: SurfaceGrid,
+  anchor: SpotGridAnchor,
+  eastOffsetM: number,
+  northOffsetM: number,
+): { elevM: number | null; sampleCount: number } {
+  const targetEastM = anchor.spotEastM + eastOffsetM;
+  const targetNorthM = anchor.spotNorthM + northOffsetM;
+  let xM = targetEastM;
+  let yM = targetNorthM;
+  if (dtm.crs === 'epsg3979') {
+    const p = enuToEpsg3979(targetEastM, targetNorthM, dtm.anchorLat, dtm.anchorLon);
+    xM = p.xM;
+    yM = p.yM;
+  }
+
+  const colC = Math.round((xM - dtm.originXM) / dtm.cellSizeM);
+  const rowC = Math.round((dtm.originYM - yM) / dtm.cellSizeM);
+
+  let sum = 0;
+  let count = 0;
+  for (let dr = -1; dr <= 1; dr++) {
+    const r = rowC + dr;
+    if (r < 0 || r >= dtm.height) continue;
+    for (let dc = -1; dc <= 1; dc++) {
+      const c = colC + dc;
+      if (c < 0 || c >= dtm.width) continue;
+      const v = dtm.data[r * dtm.width + c];
+      if (isValidElevation(v, dtm.nodataValue)) {
+        sum += v;
+        count++;
+      }
+    }
+  }
+  if (count > 0) {
+    return { elevM: sum / count, sampleCount: count };
+  }
+  const fallback = sampleSurfaceAtEnuOffset(dtm, anchor, eastOffsetM, northOffsetM);
+  return { elevM: fallback, sampleCount: fallback !== null ? 1 : 0 };
+}
+
+function solveLinear3x3(
+  mat: [
+    [number, number, number],
+    [number, number, number],
+    [number, number, number],
+  ],
+  rhs: [number, number, number],
+): [number, number, number] | null {
+  const m = [
+    [mat[0][0], mat[0][1], mat[0][2], rhs[0]],
+    [mat[1][0], mat[1][1], mat[1][2], rhs[1]],
+    [mat[2][0], mat[2][1], mat[2][2], rhs[2]],
+  ];
+
+  for (let col = 0; col < 3; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(m[col]![col]!);
+    for (let r = col + 1; r < 3; r++) {
+      const val = Math.abs(m[r]![col]!);
+      if (val > maxAbs) {
+        maxAbs = val;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-10) return null;
+    if (pivotRow !== col) {
+      const tmp = m[col]!;
+      m[col] = m[pivotRow]!;
+      m[pivotRow] = tmp;
+    }
+
+    const pivot = m[col]![col]!;
+    for (let r = col + 1; r < 3; r++) {
+      const factor = m[r]![col]! / pivot;
+      for (let c = col; c < 4; c++) {
+        m[r]![c] = m[r]![c]! - factor * m[col]![c]!;
+      }
+    }
+  }
+
+  const x2 = m[2]![3]! / m[2]![2]!;
+  const x1 = (m[1]![3]! - m[1]![2]! * x2) / m[1]![1]!;
+  const x0 = (m[0]![3]! - m[0]![1]! * x1 - m[0]![2]! * x2) / m[0]![0]!;
+  if (!Number.isFinite(x0) || !Number.isFinite(x1) || !Number.isFinite(x2)) {
+    return null;
+  }
+  return [x0, x1, x2];
+}
+
+/**
+ * Fits a least-squares plane `z(E, N) = a·E + b·N + c` over valid DTM cells within `radiusM`
+ * of `spot` to characterize local ground slope and downhill aspect (`0` = north, clockwise)
+ * for tilted-surface irradiance scaling (not horizon blocking).
+ */
+export function computeLocalTerrainTilt(
+  spot: Spot,
+  dtm: SurfaceGrid,
+  radiusM = DEFAULT_TILT_RADIUS_M,
+): LocalTerrainTilt {
+  const anchor = resolveSpotInGrid(spot, dtm);
+  let centerX = anchor.spotEastM;
+  let centerY = anchor.spotNorthM;
+  if (dtm.crs === 'epsg3979') {
+    const p = enuToEpsg3979(anchor.spotEastM, anchor.spotNorthM, dtm.anchorLat, dtm.anchorLon);
+    centerX = p.xM;
+    centerY = p.yM;
+  }
+
+  const searchHalfCells = Math.ceil((radiusM * 1.15 + dtm.cellSizeM) / dtm.cellSizeM);
+  const colCenter = Math.round((centerX - dtm.originXM) / dtm.cellSizeM);
+  const rowCenter = Math.round((dtm.originYM - centerY) / dtm.cellSizeM);
+
+  let sEE = 0;
+  let sEN = 0;
+  let sE = 0;
+  let sNN = 0;
+  let sN = 0;
+  let sEZ = 0;
+  let sNZ = 0;
+  let sZ = 0;
+  let count = 0;
+  const r2 = radiusM * radiusM;
+
+  for (let r = Math.max(0, rowCenter - searchHalfCells); r <= Math.min(dtm.height - 1, rowCenter + searchHalfCells); r++) {
+    const gridY = dtm.originYM - r * dtm.cellSizeM;
+    for (let c = Math.max(0, colCenter - searchHalfCells); c <= Math.min(dtm.width - 1, colCenter + searchHalfCells); c++) {
+      const v = dtm.data[r * dtm.width + c];
+      if (!isValidElevation(v, dtm.nodataValue)) continue;
+
+      const gridX = dtm.originXM + c * dtm.cellSizeM;
+      let eastOff: number;
+      let northOff: number;
+      if (dtm.crs === 'epsg3979') {
+        const enu = epsg3979ToEnu(gridX, gridY, dtm.anchorLat, dtm.anchorLon);
+        eastOff = enu.eastM - anchor.spotEastM;
+        northOff = enu.northM - anchor.spotNorthM;
+      } else {
+        eastOff = gridX - anchor.spotEastM;
+        northOff = gridY - anchor.spotNorthM;
+      }
+
+      if (eastOff * eastOff + northOff * northOff > r2 + 1e-6) continue;
+      sEE += eastOff * eastOff;
+      sEN += eastOff * northOff;
+      sE += eastOff;
+      sNN += northOff * northOff;
+      sN += northOff;
+      sEZ += eastOff * v;
+      sNZ += northOff * v;
+      sZ += v;
+      count++;
+    }
+  }
+
+  if (count < 3) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
+  }
+
+  const solved = solveLinear3x3(
+    [
+      [sEE, sEN, sE],
+      [sEN, sNN, sN],
+      [sE, sN, count],
+    ],
+    [sEZ, sNZ, sZ],
+  );
+  if (!solved) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
+  }
+
+  const [a, b] = solved;
+  const grad = Math.hypot(a, b);
+  const slopeDeg = Math.atan(grad) * RAD2DEG;
+  if (grad < 1e-9) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
+  }
+  const aspectRaw = (Math.atan2(-a, -b) * RAD2DEG + 360) % 360;
+  return {
+    slopeDeg: Number(slopeDeg.toFixed(3)),
+    aspectDeg: Number((aspectRaw === 360 ? 0 : aspectRaw).toFixed(2)),
+    sampleCount: count,
+    radiusM,
+  };
+}
+
+/**
+ * Computes direct-beam irradiance multiplier on a tilted terrain plane (`slopeDeg`, `aspectDeg`)
+ * relative to horizontal beam irradiance: `max(0, cos(theta_i)) / max(0.05, sin(sunElDeg))`.
+ */
+export function tiltedBeamIrradianceFactor(
+  sunAzDeg: number,
+  sunElDeg: number,
+  slopeDeg: number,
+  aspectDeg: number,
+): number {
+  if (sunElDeg <= 0) return 0;
+  const elRad = sunElDeg * DEG2RAD;
+  const slopeRad = slopeDeg * DEG2RAD;
+  const dAzRad = (sunAzDeg - aspectDeg) * DEG2RAD;
+  const cosThetaI =
+    Math.sin(elRad) * Math.cos(slopeRad) +
+    Math.cos(elRad) * Math.sin(slopeRad) * Math.cos(dAzRad);
+  if (cosThetaI <= 0) return 0;
+  return cosThetaI / Math.max(0.05, Math.sin(elRad));
+}
+
+function azToCompass16(azDeg: number): string {
+  const dirs = [
+    'N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+    'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+  ] as const;
+  const norm = ((azDeg % 360) + 360) % 360;
+  const idx = Math.round(norm / 22.5) % 16;
+  return dirs[idx]!;
+}
+
+/**
+ * Searches `dsm - dtm` cells within `maxSearchM` (default `6 m`) for the low-canopy
+ * corridor (`< maxCanopyM`, default `1.5 m`) preferring cells with the widest local
+ * low-canopy clearance around them.
+ */
+export function findNearestLowCanopySpot(
+  spot: Spot,
+  dsm: SurfaceGrid,
+  dtm: SurfaceGrid,
+  options: LowCanopySearchOptions = {},
+): LowCanopySnapResult {
+  const maxSearchM = Math.max(1, options.maxSearchM ?? 6);
+  const maxCanopyM = options.maxCanopyM ?? 1.5;
+  const countRadiusM = Math.max(1, options.countRadiusM ?? 5);
+  const keepIfClear = options.keepIfClear ?? true;
+
+  const dsmAnchor = resolveSpotInGrid(spot, dsm);
+  const dtmAnchor = resolveSpotInGrid(spot, dtm);
+
+  const zDsmSpot = sampleSurfaceAtEnuOffset(dsm, dsmAnchor, 0, 0);
+  const zDtmSpot = sampleSurfaceAtEnuOffset(dtm, dtmAnchor, 0, 0);
+  const canopyBeforeM =
+    zDsmSpot !== null && zDtmSpot !== null ? Math.max(0, zDsmSpot - zDtmSpot) : 0;
+
+  const stepM = Math.max(0.5, Math.min(1.0, dsm.cellSizeM));
+  const scanRadiusM = maxSearchM + 4;
+  const cells: Array<{
+    eastM: number;
+    northM: number;
+    distM: number;
+    chm: number;
+    isLow: boolean;
+  }> = [];
+
+  let lowCellsWithin5m = 0;
+  const countR2 = countRadiusM * countRadiusM;
+
+  // Sample native grid-aligned ENU offsets around spot so 1 m cells are covered cleanly
+  const minOffset = -Math.ceil(scanRadiusM);
+  const maxOffset = Math.ceil(scanRadiusM);
+  for (let northM = minOffset; northM <= maxOffset; northM += stepM) {
+    for (let eastM = minOffset; eastM <= maxOffset; eastM += stepM) {
+      const distM = Math.hypot(eastM, northM);
+      if (distM > scanRadiusM) continue;
+      const zS = sampleSurfaceAtEnuOffset(dsm, dsmAnchor, eastM, northM);
+      const zT = sampleSurfaceAtEnuOffset(dtm, dtmAnchor, eastM, northM);
+      if (zS === null || zT === null) continue;
+      const chm = Math.max(0, zS - zT);
+      const isLow = chm < maxCanopyM;
+      if (isLow && distM <= Math.sqrt(countR2)) {
+        // Count 1 m grid steps within countRadiusM
+        if (Math.abs(eastM - Math.round(eastM)) < 1e-6 && Math.abs(northM - Math.round(northM)) < 1e-6) {
+          lowCellsWithin5m++;
+        }
+      }
+      cells.push({ eastM, northM, distM, chm, isLow });
+    }
+  }
+
+  const tallCells = cells.filter((c) => !c.isLow);
+  const clearanceOf = (eastM: number, northM: number): number => {
+    if (tallCells.length === 0) return scanRadiusM;
+    let minD = scanRadiusM;
+    for (const tc of tallCells) {
+      const d = Math.hypot(eastM - tc.eastM, northM - tc.northM);
+      if (d < minD) minD = d;
+    }
+    return minD;
+  };
+
+  const spotClearance = canopyBeforeM < maxCanopyM ? clearanceOf(0, 0) : 0;
+  if (keepIfClear && canopyBeforeM < maxCanopyM && spotClearance >= 1.5) {
+    return {
+      found: true,
+      snappedEastM: 0,
+      snappedNorthM: 0,
+      snappedLat: spot.lat,
+      snappedLon: spot.lon,
+      shiftM: 0,
+      directionDeg: 0,
+      directionCompass: '—',
+      canopyBeforeM: Number(canopyBeforeM.toFixed(2)),
+      canopyAfterM: Number(canopyBeforeM.toFixed(2)),
+      lowCellsWithin5m,
+    };
+  }
+
+  let best: {
+    eastM: number;
+    northM: number;
+    distM: number;
+    chm: number;
+    score: number;
+  } | null = null;
+
+  for (const c of cells) {
+    if (!c.isLow || c.distM > maxSearchM) continue;
+    const clearance = clearanceOf(c.eastM, c.northM);
+    const score = clearance - 0.15 * c.distM - 0.2 * c.chm;
+    if (!best || score > best.score) {
+      best = { eastM: c.eastM, northM: c.northM, distM: c.distM, chm: c.chm, score };
+    }
+  }
+
+  if (!best) {
+    return {
+      found: false,
+      snappedEastM: 0,
+      snappedNorthM: 0,
+      snappedLat: spot.lat,
+      snappedLon: spot.lon,
+      shiftM: 0,
+      directionDeg: 0,
+      directionCompass: '—',
+      canopyBeforeM: Number(canopyBeforeM.toFixed(2)),
+      canopyAfterM: Number(canopyBeforeM.toFixed(2)),
+      lowCellsWithin5m,
+    };
+  }
+
+  const ll = enuToLatLon(best.eastM, best.northM, spot.lat, spot.lon);
+  const dirDeg =
+    best.distM > 1e-6
+      ? ((Math.atan2(best.eastM, best.northM) * RAD2DEG) % 360 + 360) % 360
+      : 0;
+
+  return {
+    found: true,
+    snappedEastM: Number(best.eastM.toFixed(2)),
+    snappedNorthM: Number(best.northM.toFixed(2)),
+    snappedLat: ll.latDeg,
+    snappedLon: ll.lonDeg,
+    shiftM: Number(best.distM.toFixed(2)),
+    directionDeg: Number(dirDeg.toFixed(1)),
+    directionCompass: best.distM > 1e-6 ? azToCompass16(dirDeg) : '—',
+    canopyBeforeM: Number(canopyBeforeM.toFixed(2)),
+    canopyAfterM: Number(best.chm.toFixed(2)),
+    lowCellsWithin5m,
+  };
 }
 
 function buildSubRayOffsetsDeg(count: number, halfSpanDeg = 0.4): number[] {
@@ -270,6 +640,9 @@ export function analyzeSurface(
 ): SurfaceAnalysisResult {
   const radiusM = options.radiusM ?? 100;
   const terrainRadiusM = Math.max(radiusM, options.terrainRadiusM ?? 2000);
+  const minTerrainDistanceM = Math.max(0, options.minTerrainDistanceM ?? DEFAULT_MIN_TERRAIN_DIST_M);
+  const nearCanopyMinM = Math.max(0, options.nearCanopyMinM ?? DEFAULT_NEAR_CANOPY_MIN_M);
+  const tiltRadiusM = Math.max(1, options.tiltRadiusM ?? DEFAULT_TILT_RADIUS_M);
   const dsmStepM = options.dsmStepM ?? Math.max(0.5, 0.5 * dsm.cellSizeM);
   const dtmStepM = options.dtmStepM ?? Math.max(1.0, options.farDtm?.cellSizeM ?? dtm.cellSizeM);
   const dsmSubRays = buildSubRayOffsetsDeg(options.dsmSubRaysPerDeg ?? 3, 0.35);
@@ -301,7 +674,7 @@ export function analyzeSurface(
     dsm.datasetId ??
     'NRCAN-HRDEM-1m+mosaic-2m';
   const utc = options.utc ?? new Date().toISOString();
-  const hEyeM = spot.heightAboveGroundM ?? 0;
+  const hEyeM = options.hEyeM ?? DEFAULT_H_EYE_M;
 
   const dsmAnchor = resolveSpotInGrid(spot, dsm);
   const dtmAnchor = resolveSpotInGrid(spot, dtm);
@@ -310,18 +683,22 @@ export function analyzeSurface(
   const farDsmAnchor = farDsmGrid ? resolveSpotInGrid(spot, farDsmGrid) : null;
   const farDtmAnchor = farDtmGrid ? resolveSpotInGrid(spot, farDtmGrid) : null;
 
+  const spotGround3x3 = sampleDtm3x3Mean(dtm, dtmAnchor, 0, 0);
   const spotGroundElevM =
-    sampleSurfaceAtEnuOffset(dtm, dtmAnchor, 0, 0) ??
+    spotGround3x3.elevM ??
     (farDtmGrid && farDtmAnchor
       ? sampleSurfaceAtEnuOffset(farDtmGrid, farDtmAnchor, 0, 0)
       : null) ??
     spot.elevM ??
     0;
+  const spotGroundSampleCount = spotGround3x3.sampleCount;
+
+  const localTilt = computeLocalTerrainTilt(spot, dtm, tiltRadiusM);
 
   const stencil = buildSpotStencil(spotErrorM);
   const stencilGroundZ = stencil.map((pt) => {
     const zG =
-      sampleSurfaceAtEnuOffset(dtm, dtmAnchor, pt.dxM, pt.dyM) ?? spotGroundElevM;
+      sampleDtm3x3Mean(dtm, dtmAnchor, pt.dxM, pt.dyM).elevM ?? spotGroundElevM;
     return zG + hEyeM;
   });
 
@@ -382,7 +759,7 @@ export function analyzeSurface(
           const zDtm = sampleSurfaceAtEnuOffset(dtm, dtmAnchor, eastOff, northOff);
           const zDsm = sampleSurfaceAtEnuOffset(dsm, dsmAnchor, eastOff, northOff);
 
-          if (zDtm !== null) {
+          if (zDtm !== null && dist >= minTerrainDistanceM) {
             const relT = zDtm - zEye - curvDrop;
             const bT = computeSampleAngleBounds(
               relT,
@@ -399,32 +776,37 @@ export function analyzeSurface(
 
           if (zDsm !== null) {
             const relS = zDsm - zEye - curvDrop;
-            const isCanopy =
-              zDtm !== null ? zDsm - zDtm > 0.25 : relS > 0.25;
-            const bS = computeSampleAngleBounds(
-              relS,
-              dist,
-              pixelSizeM,
-              isCanopy ? dsmVerticalErrorM : dtmVerticalErrorM,
-            );
-            if (sIdx === 0) {
-              const clampedNom = clampElDeg(bS.nomDeg);
-              if (clampedNom > nominalDsmMax) {
-                nominalDsmMax = clampedNom;
-                nominalDsmDist = dist;
-                nominalDsmH = Math.max(0, relS);
+            const canopyHeight = zDtm !== null ? zDsm - zDtm : relS;
+            const countDsmStep =
+              dist >= minTerrainDistanceM || canopyHeight >= nearCanopyMinM;
+            if (countDsmStep) {
+              const isCanopy =
+                zDtm !== null ? canopyHeight > 0.25 : relS > 0.25;
+              const bS = computeSampleAngleBounds(
+                relS,
+                dist,
+                pixelSizeM,
+                isCanopy ? dsmVerticalErrorM : dtmVerticalErrorM,
+              );
+              if (sIdx === 0) {
+                const clampedNom = clampElDeg(bS.nomDeg);
+                if (clampedNom > nominalDsmMax) {
+                  nominalDsmMax = clampedNom;
+                  nominalDsmDist = dist;
+                  nominalDsmH = Math.max(0, relS);
+                }
+                if (assumedExtraNom !== null) {
+                  const canopyAbove =
+                    zDtm !== null && canopyHeight >= assumptions.canopyThresholdM;
+                  const relAssumed =
+                    relS + (canopyAbove ? extraAssumptionM : 0);
+                  const elAssumed = clampElDeg(Math.atan2(relAssumed, dist) * RAD2DEG);
+                  if (elAssumed > nominalAssumedMax) nominalAssumedMax = elAssumed;
+                }
               }
-              if (assumedExtraNom !== null) {
-                const canopyAbove =
-                  zDtm !== null && zDsm - zDtm >= assumptions.canopyThresholdM;
-                const relAssumed =
-                  relS + (canopyAbove ? extraAssumptionM : 0);
-                const elAssumed = clampElDeg(Math.atan2(relAssumed, dist) * RAD2DEG);
-                if (elAssumed > nominalAssumedMax) nominalAssumedMax = elAssumed;
-              }
+              if (bS.loDeg > spotDsmLoCandidate) spotDsmLoCandidate = bS.loDeg;
+              if (bS.hiDeg > spotDsmHiCandidate) spotDsmHiCandidate = bS.hiDeg;
             }
-            if (bS.loDeg > spotDsmLoCandidate) spotDsmLoCandidate = bS.loDeg;
-            if (bS.hiDeg > spotDsmHiCandidate) spotDsmHiCandidate = bS.hiDeg;
           }
         }
       }
@@ -453,7 +835,7 @@ export function analyzeSurface(
   const zEyeCenter = stencilGroundZ[0]!;
   const farDsmCellM = farDsmGrid?.cellSizeM ?? dsm.cellSizeM;
   const farDtmCellM = farDtmGrid?.cellSizeM ?? dtm.cellSizeM;
-  const dStartZone2 = Math.max(dMinLocal, radiusM + 0.5 * dtmStepM);
+  const dStartZone2 = Math.max(dMinLocal, minTerrainDistanceM, radiusM + 0.5 * dtmStepM);
 
   for (let az = 0; az < HORIZON_MASK_BINS; az++) {
     let bestFarDsmNom = 0;
@@ -706,7 +1088,9 @@ export function analyzeSurface(
   return {
     spotId: spot.id,
     spotGroundElevM,
+    spotGroundSampleCount,
     hEyeM,
+    localTilt,
     observations,
     combinedMask,
     terrainMask,
@@ -722,6 +1106,8 @@ export function analyzeSurface(
       pixelSizeM,
       dsmVerticalErrorM,
       dtmVerticalErrorM,
+      minTerrainDistanceM,
+      nearCanopyMinM,
     },
   };
 }
@@ -729,15 +1115,19 @@ export function analyzeSurface(
 /**
  * Spec-signature ray-marcher returning 360 x 1 deg `geodata` `Observation[]`
  * with uncertainty derived from raster resolution (1 m) and map-tapped spot error (±2 m).
+ * Defaults observer height `hEyeM` to `0.4 m` unless explicitly provided.
  */
 export function maskFromSurface(
   spot: Spot,
   dsm: SurfaceGrid,
   dtm: SurfaceGrid,
   radiusM = 100,
-  hEyeM = spot.heightAboveGroundM ?? 0,
+  hEyeM?: number,
   options: MaskFromSurfaceOptions = {},
 ): Observation[] {
-  const spotWithEye: Spot = { ...spot, heightAboveGroundM: hEyeM };
-  return analyzeSurface(spotWithEye, dsm, dtm, { ...options, radiusM }).observations;
+  return analyzeSurface(spot, dsm, dtm, {
+    ...options,
+    radiusM,
+    hEyeM: hEyeM ?? options.hEyeM,
+  }).observations;
 }

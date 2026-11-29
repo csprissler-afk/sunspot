@@ -16,21 +16,29 @@ export const REPORTS_DIR = path.join(GEODATA_DIR, 'reports');
 export const TEST_SPOTS_PATH = path.join(DATA_DIR, 'test-spots.json');
 export const GROUND_TRUTH_PATH = path.join(DATA_DIR, 'ground-truth.json');
 
+export type RawTestSpotEntry = {
+  id: string;
+  label?: string;
+  lat: number;
+  lon: number;
+  originalLat?: number;
+  originalLon?: number;
+  elevM?: number;
+  tz?: string;
+  heightAboveGroundM?: number;
+};
+
 export type RawTestSpotsFile = {
   notes?: string;
   tz?: string;
-  spots: Array<{
-    id: string;
-    label?: string;
-    lat: number;
-    lon: number;
-    elevM?: number;
-    tz?: string;
-    heightAboveGroundM?: number;
-  }>;
+  spots: RawTestSpotEntry[];
 };
 
-export type LoadedSpot = Spot & { label: string };
+export type LoadedSpot = Spot & {
+  label: string;
+  originalLat: number;
+  originalLon: number;
+};
 
 /** Loads private test spots from gitignored `data/test-spots.json`. */
 export function loadTestSpots(filePath = TEST_SPOTS_PATH): LoadedSpot[] {
@@ -49,10 +57,44 @@ export function loadTestSpots(filePath = TEST_SPOTS_PATH): LoadedSpot[] {
     label: s.label ?? s.id,
     lat: s.lat,
     lon: s.lon,
+    originalLat: s.originalLat ?? s.lat,
+    originalLon: s.originalLon ?? s.lon,
     elevM: s.elevM,
     tz: s.tz ?? defaultTz,
     heightAboveGroundM: s.heightAboveGroundM ?? 0,
   }));
+}
+
+/**
+ * Updates coordinates in gitignored `data/test-spots.json` while preserving
+ * each spot's original phone GPS position under `originalLat`/`originalLon`.
+ */
+export function saveUpdatedTestSpots(
+  updates: ReadonlyArray<{ id: string; lat: number; lon: number }>,
+  filePath = TEST_SPOTS_PATH,
+): LoadedSpot[] {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing ${filePath}.`);
+  }
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RawTestSpotsFile;
+  const byId = new Map(updates.map((u) => [u.id, u]));
+
+  raw.spots = raw.spots.map((s) => {
+    const upd = byId.get(s.id);
+    if (!upd) return s;
+    const origLat = s.originalLat ?? s.lat;
+    const origLon = s.originalLon ?? s.lon;
+    return {
+      ...s,
+      originalLat: Number(origLat.toFixed(7)),
+      originalLon: Number(origLon.toFixed(7)),
+      lat: Number(upd.lat.toFixed(7)),
+      lon: Number(upd.lon.toFixed(7)),
+    };
+  });
+
+  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2));
+  return loadTestSpots(filePath);
 }
 
 export type ClipMeta = Omit<SurfaceGrid, 'data'> & {

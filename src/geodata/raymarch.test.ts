@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { Spot } from '../../contracts/types.ts';
 import { evaluateDay } from '../engine/index.ts';
 import { enuToEpsg3979 } from './crs.ts';
-import { analyzeSurface, maskFromSurface } from './raymarch.ts';
+import {
+  analyzeSurface,
+  computeLocalTerrainTilt,
+  findNearestLowCanopySpot,
+  maskFromSurface,
+  tiltedBeamIrradianceFactor,
+} from './raymarch.ts';
 import type { SurfaceGrid } from './types.ts';
 
 function makeEnuGrid(
@@ -68,7 +74,7 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
     }
   });
 
-  it('computes exact atan(H / d) for known wall & hEyeM geometry and matches Picton west-wall timing', () => {
+  it('computes exact atan(H / d) with hEyeM = 0.4 default, explicit overrides, and Picton west-wall timing', () => {
     // 7 m tall infinite-ish wall 8 m due West (east <= -8 m) + 10 m wall 8 m due South
     const dsm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
       if (e <= -8 && Math.abs(n) <= 80) return 87;
@@ -77,7 +83,26 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
     });
     const dtm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
 
-    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+    // Default hEyeM = 0.4 m even when spot.heightAboveGroundM === 0
+    const resDefaultEye = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 100,
+      terrainRadiusM: 100,
+      spotErrorM: 0,
+      pixelSizeM: 0,
+      dsmVerticalErrorM: 0,
+    });
+    expect(resDefaultEye.hEyeM).toBe(0.4);
+    expect(resDefaultEye.bins[180]!.combinedElDeg).toBeCloseTo(
+      (Math.atan2(10 - 0.4, 8) * 180) / Math.PI,
+      0,
+    );
+
+    const obsDefaultEye = maskFromSurface(PICTON_SPOT, dsm, dtm, 100);
+    expect(obsDefaultEye[180]!.maskElDeg!).toBeLessThan(55);
+
+    // Explicit hEyeM = 0 gives exact ground-level atan(7/8) and atan(10/8)
+    const resZeroEye = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      hEyeM: 0,
       radiusM: 100,
       terrainRadiusM: 100,
       spotErrorM: 0,
@@ -87,9 +112,9 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
 
     const expectedWest = (Math.atan2(7, 8) * 180) / Math.PI; // 41.186°
     const expectedSouth = (Math.atan2(10, 8) * 180) / Math.PI; // 51.340°
-    expect(res.bins[270]!.combinedElDeg).toBeCloseTo(expectedWest, 0);
-    expect(res.bins[180]!.combinedElDeg).toBeCloseTo(expectedSouth, 0);
-    expect(res.bins[90]!.combinedElDeg).toBe(0);
+    expect(resZeroEye.bins[270]!.combinedElDeg).toBeCloseTo(expectedWest, 0);
+    expect(resZeroEye.bins[180]!.combinedElDeg).toBeCloseTo(expectedSouth, 0);
+    expect(resZeroEye.bins[90]!.combinedElDeg).toBe(0);
 
     // Raising eye height by 1.5 m lowers south-wall angle to atan((10 - 1.5) / 8)
     const obsElevated = maskFromSurface(PICTON_SPOT, dsm, dtm, 100, 1.5, {
@@ -106,6 +131,7 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
       e <= -8 ? 87 : 80,
     );
     const westRes = analyzeSurface(PICTON_SPOT, westOnlyDsm, dtm, {
+      hEyeM: 0,
       radiusM: 100,
       terrainRadiusM: 100,
       spotErrorM: 0,
@@ -125,6 +151,96 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
     const earliestEnd = evaluateDay('2026-06-21', PICTON_SPOT, minSunMask).intervals[0]!.end;
     const latestEnd = evaluateDay('2026-06-21', PICTON_SPOT, maxSunMask).intervals[0]!.end;
     expect(earliestEnd <= '16:50' && latestEnd >= '16:50').toBe(true);
+  });
+
+  it('computes 3x3 DTM mean ground height, skips DTM < 3 m, and filters DSM < 3 m by canopy >= 1.5 m', () => {
+    // 3x3 center spike: center pixel (0, 0) = 89 m, 8 surrounding cells = 80 m -> 3x3 mean = 81 m
+    // Plus 10 m DTM bump at d = 2 m South (< 3 m, skipped for terrainMask) and 10 m DTM bump at d = 5 m West
+    // Plus DSM < 3 m test: 1.0 m low bush at 2 m North (ignored < 1.5 m), 2.5 m fence at 2 m East (counted >= 1.5 m)
+    const dtm = makeEnuGrid(30, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (Math.round(e) === 0 && Math.round(n) === 0) return 89;
+      if (Math.hypot(e, n + 2) <= 0.6) return 90; // < 3 m South DTM bump
+      if (Math.hypot(e + 5, n) <= 0.6) return 86; // 5 m West DTM bump
+      return 80;
+    });
+    const dsm = makeEnuGrid(30, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      const base =
+        Math.round(e) === 0 && Math.round(n) === 0
+          ? 80
+          : Math.hypot(e, n + 2) <= 0.6
+            ? 90
+            : Math.hypot(e + 5, n) <= 0.6
+              ? 86
+              : 80;
+      if (Math.hypot(e, n - 2) <= 0.6) return base + 1.0; // < 1.5 m CHM at 2 m North
+      if (Math.hypot(e - 2, n) <= 0.6) return base + 2.5; // >= 1.5 m CHM at 2 m East
+      return base;
+    });
+
+    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 25,
+      terrainRadiusM: 25,
+      spotErrorM: 0,
+      pixelSizeM: 0,
+      dsmVerticalErrorM: 0,
+      dtmVerticalErrorM: 0,
+    });
+
+    // 3x3 mean: (8 * 80 + 89) / 9 = 81.0 m
+    expect(res.spotGroundSampleCount).toBe(9);
+    expect(res.spotGroundElevM).toBeCloseTo(81.0, 2);
+
+    // Terrain-only skips < 3 m South bump (0°), sees >= 3 m West bump (atan((86 - 81.4)/5) = 42.6°)
+    expect(res.bins[180]!.terrainElDeg).toBe(0);
+    expect(res.bins[270]!.terrainElDeg).toBeGreaterThan(35);
+
+    // DSM < 3 m ignores 1.0 m North bush (< 1.5 m), counts 2.5 m East fence (>= 1.5 m)
+    expect(res.bins[0]!.dsmLocalElDeg).toBe(0);
+    expect(res.bins[90]!.dsmLocalElDeg).toBeGreaterThan(25);
+  });
+
+  it('fits 5 m least-squares terrain tilt (slope & downhill aspect) and computes tilted beam factor', () => {
+    // South-facing slope: z(E, N) = 100 + 0.2 * N -> uphill North, downhill South (aspect = 180°, slope = atan(0.2) = 11.31°)
+    const southSlopeDtm = makeEnuGrid(15, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (_e, n) => 100 + 0.2 * n);
+    const tilt = computeLocalTerrainTilt(PICTON_SPOT, southSlopeDtm, 5);
+    expect(tilt.sampleCount).toBeGreaterThan(70);
+    expect(tilt.slopeDeg).toBeCloseTo((Math.atan(0.2) * 180) / Math.PI, 1);
+    expect(tilt.aspectDeg).toBeCloseTo(180, 1);
+
+    // East-facing slope: z(E, N) = 100 - 0.1 * E -> downhill East (aspect = 90°)
+    const eastSlopeDtm = makeEnuGrid(15, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e) => 100 - 0.1 * e);
+    const eastTilt = computeLocalTerrainTilt(PICTON_SPOT, eastSlopeDtm, 5);
+    expect(eastTilt.aspectDeg).toBeCloseTo(90, 1);
+
+    // Tilted irradiance multiplier on winter noon sun (az=180°, el=22.6°)
+    const flatFactor = tiltedBeamIrradianceFactor(180, 22.6, 0, 180);
+    const southBoost = tiltedBeamIrradianceFactor(180, 22.6, 11.31, 180);
+    const northDrop = tiltedBeamIrradianceFactor(180, 22.6, 11.31, 0);
+    expect(flatFactor).toBeCloseTo(1.0, 4);
+    expect(southBoost).toBeGreaterThan(1.35);
+    expect(northDrop).toBeLessThan(0.6);
+    expect(tiltedBeamIrradianceFactor(180, -2, 11.31, 180)).toBe(0);
+  });
+
+  it('finds nearest low-canopy corridor center within 6 m while avoiding canopy edges', () => {
+    // Spot sits under 12 m trees; open 5 m-wide corridor (CHM = 0.4 m) runs N-S centered at East = +4 m (E in [2, 6])
+    const dtm = makeEnuGrid(15, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+    const dsm = makeEnuGrid(15, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e) =>
+      e >= 2 && e <= 6 ? 80.4 : 92,
+    );
+
+    const snap = findNearestLowCanopySpot(PICTON_SPOT, dsm, dtm, {
+      maxSearchM: 6,
+      maxCanopyM: 1.5,
+    });
+
+    expect(snap.found).toBe(true);
+    expect(snap.canopyBeforeM).toBeCloseTo(12, 1);
+    expect(snap.canopyAfterM).toBeCloseTo(0.4, 1);
+    expect(snap.snappedEastM).toBeGreaterThanOrEqual(3);
+    expect(snap.snappedEastM).toBeLessThanOrEqual(4.5);
+    expect(snap.directionCompass).toBe('E');
+    expect(snap.lowCellsWithin5m).toBeGreaterThan(10);
   });
 
   it('corrects the ~16.14° EPSG:3979 grid convergence when ray-marching native EPSG:3979 grids', () => {
@@ -252,8 +368,11 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
       pixelSizeM: 1,
     });
 
-    // North: dominated by Zone 1 1 m DSM tree (r=2m centered at 25m -> front edge 23m, atan(12/23)=27.55°), terrain-only is 0°
-    expect(res.bins[0]!.combinedElDeg).toBeCloseTo(27.55, 0);
+    // North: dominated by Zone 1 1 m DSM tree (r=2m centered at 25m -> front edge 23m, hEyeM=0.4 -> atan(11.6/23)=26.76°), terrain-only is 0°
+    expect(res.bins[0]!.combinedElDeg).toBeCloseTo(
+      (Math.atan2(12 - 0.4, 23) * 180) / Math.PI,
+      1,
+    );
     expect(res.bins[0]!.dominantZone).toBe('dsm-100m');
     expect(res.bins[0]!.terrainElDeg).toBe(0);
 

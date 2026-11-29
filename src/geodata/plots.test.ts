@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Spot } from '../../contracts/types.ts';
+import { enuToLatLon } from './crs.ts';
 import {
   buildSunPathSeries,
   renderCanopyHistogramSvg,
+  renderCanopyMapSvg,
   renderHorizonMaskSvg,
 } from './plots.ts';
-import type { AzimuthHorizonBin, CanopyHeightSummary } from './types.ts';
+import type { AzimuthHorizonBin, CanopyHeightSummary, SurfaceGrid } from './types.ts';
 
 describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
   it('renders canopy histogram SVG with non-color patterns and zero leaked coordinates', () => {
@@ -89,5 +91,58 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
     expect(svg).toContain('Combined DSM (100 m 1m + 2 km 2m, dashed)');
     expect(svg).not.toContain('44.0084');
     expect(svg).not.toContain('-77.1406');
+  });
+
+  it('renders 40x40 m canopy-height map SVG with 5 m GPS rings, snap indicators, and zero leaked coordinates', () => {
+    const anchorLat = 44.051234;
+    const anchorLon = -77.081234;
+    const size = 61; // -30..+30 m
+    const dtmData = new Float32Array(size * size).fill(80);
+    const dsmData = new Float32Array(size * size);
+
+    for (let r = 0; r < size; r++) {
+      const n = 30 - r;
+      for (let c = 0; c < size; c++) {
+        // E-W corridor |n| <= 2.5 has 0.4 m canopy; N/S forest has 16 m canopy
+        dsmData[r * size + c] = Math.abs(n) <= 2.5 ? 80.4 : 96;
+      }
+    }
+
+    const dsm: SurfaceGrid = {
+      width: size,
+      height: size,
+      cellSizeM: 1,
+      originXM: -30,
+      originYM: 30,
+      anchorLat,
+      anchorLon,
+      crs: 'local-enu',
+      data: dsmData,
+    };
+    const dtm: SurfaceGrid = { ...dsm, data: dtmData };
+
+    const llN = enuToLatLon(0, 2, anchorLat, anchorLon);
+    const llS = enuToLatLon(0, -2, anchorLat, anchorLon);
+    const llM = enuToLatLon(0, 4, anchorLat, anchorLon); // inside 16 m trees, 4 m north of corridor
+    const spots = [
+      { id: 'north-edge', label: 'North edge', lat: llN.latDeg, lon: llN.lonDeg, tz: 'America/Toronto', heightAboveGroundM: 0 },
+      { id: 'south-edge', label: 'South edge', lat: llS.latDeg, lon: llS.lonDeg, tz: 'America/Toronto', heightAboveGroundM: 0 },
+      { id: 'middle', label: 'Middle', lat: llM.latDeg, lon: llM.lonDeg, tz: 'America/Toronto', heightAboveGroundM: 0 },
+    ];
+
+    const svg = renderCanopyMapSvg(dsm, dtm, spots);
+    expect(svg.startsWith('<svg')).toBe(true);
+    expect(svg.endsWith('</svg>')).toBe(true);
+    expect(svg).toContain('#F7FBFD');
+    expect(svg).toContain('#D55E00');
+    expect(svg).toContain('N ↑');
+    expect(svg).toContain('10 m');
+    expect(svg).toContain('±5 m GPS uncertainty');
+    expect(svg).toContain('marker-end="url(#snapArrow)"');
+    expect(svg).toContain('north-edge');
+    expect(svg).toContain('south-edge');
+    expect(svg).toContain('middle');
+    expect(svg).not.toContain('44.0512');
+    expect(svg).not.toContain('-77.0812');
   });
 });

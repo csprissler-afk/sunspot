@@ -47,10 +47,18 @@ export type SurfacePriorAssumptions = {
 };
 
 export type MaskFromSurfaceOptions = {
+  /** Observer height above bare ground in metres (default `0.4`). */
+  hEyeM?: number;
   /** Zone 1 local DSM ray-march radius in metres (default `100`). */
   radiusM?: number;
   /** Zone 2 far-field ray-march radius in metres (default `2000`). */
   terrainRadiusM?: number;
+  /** Minimum radial distance (m) for bare-earth DTM terrain ray-marching (default `3.0`). */
+  minTerrainDistanceM?: number;
+  /** Minimum canopy height (`DSM - DTM`, m) required to count DSM steps within `minTerrainDistanceM` (default `1.5`). */
+  nearCanopyMinM?: number;
+  /** Local DTM plane-fit radius (m) for ground slope & aspect irradiance tilt (default `5.0`). */
+  tiltRadiusM?: number;
   /** Optional 2 m mosaic DSM for Zone 2 (`radiusM..terrainRadiusM`). */
   farDsm?: SurfaceGrid;
   /** Optional 2 m mosaic DTM for Zone 2 (`radiusM..terrainRadiusM`) bare-earth terrain mask. */
@@ -133,15 +141,50 @@ export type CanopyHeightSummary = {
   bins: CanopyHistogramBin[];
 };
 
+export type LocalTerrainTilt = {
+  slopeDeg: number;
+  /** Downhill slope normal azimuth in degrees (`0` = north, clockwise). */
+  aspectDeg: number;
+  sampleCount: number;
+  radiusM: number;
+};
+
+export type LowCanopySearchOptions = {
+  maxSearchM?: number;
+  maxCanopyM?: number;
+  /** Radius in metres for counting low-canopy cells around input spot (default `5`). */
+  countRadiusM?: number;
+  /** Keep current spot if already below `maxCanopyM` with strong local clearance (default `true`). */
+  keepIfClear?: boolean;
+};
+
+export type LowCanopySnapResult = {
+  found: boolean;
+  /** East shift in metres relative to input spot (`ΔE`). */
+  snappedEastM: number;
+  /** North shift in metres relative to input spot (`ΔN`). */
+  snappedNorthM: number;
+  snappedLat: number;
+  snappedLon: number;
+  shiftM: number;
+  directionDeg: number;
+  directionCompass: string;
+  canopyBeforeM: number;
+  canopyAfterM: number;
+  lowCellsWithin5m: number;
+};
+
 export type SurfaceAnalysisResult = {
   spotId: string;
   spotGroundElevM: number;
+  spotGroundSampleCount: number;
   hEyeM: number;
+  localTilt: LocalTerrainTilt;
   /** 360 x 1 deg contract-compliant `geodata` observations (`leaf: 'unknown'` by default). */
   observations: Observation[];
   /** Combined Zone 1 (1 m DSM 100 m) + Zone 2 (2 m mosaic DSM 2 km) horizon mask. */
   combinedMask: HorizonMask;
-  /** Separate bare-earth DTM-only horizon mask (1 m DTM 100 m + 2 m mosaic DTM 2 km). */
+  /** Separate bare-earth DTM-only horizon mask (1 m DTM >= 3 m + 2 m mosaic DTM 2 km). */
   terrainMask: HorizonMask;
   /** Zone 1 (<=100 m) 1 m DSM-only horizon mask. */
   dsmLocalMask: HorizonMask;
@@ -156,6 +199,8 @@ export type SurfaceAnalysisResult = {
     pixelSizeM: number;
     dsmVerticalErrorM: number;
     dtmVerticalErrorM: number;
+    minTerrainDistanceM: number;
+    nearCanopyMinM: number;
   };
 };
 
@@ -238,6 +283,18 @@ export type HorizonPlotOptions = {
   height?: number;
 };
 
+export type CanopyMapSpotInput = Spot & { label?: string };
+
+export type CanopyMapOptions = {
+  title?: string;
+  spanM?: number;
+  gpsRingRadiusM?: number;
+  maxSnapSearchM?: number;
+  maxCanopyM?: number;
+  width?: number;
+  height?: number;
+};
+
 export type SpotSevenDayRow = {
   date: string;
   sunriseToSunset: string;
@@ -247,6 +304,7 @@ export type SpotSevenDayRow = {
   latestLeave: string | null;
   directSunH: [number, number];
   clearEnergyKWhM2: number;
+  statusLabel?: string;
 };
 
 /** Note: Google Solar API `hourlyShade` (bit `day-1` of band `hour` in raster `month-1`) is deferred as a future optional benchmark once an API key is available. */

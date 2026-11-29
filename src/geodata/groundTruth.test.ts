@@ -109,7 +109,7 @@ describe('groundTruth validator (two-timestamp dappled/clear transitions)', () =
     expect(comp.departure.errVsDappledMin!).toBeGreaterThan(0);
   });
 
-  it('generates 7 consecutive forecast days with arrive/leave times', () => {
+  it('generates 7 consecutive forecast days with arrive/leave times and labels zero clear-sun days', () => {
     const mask = makeWallMask(PICTON_SPOT.id, 25, 15);
     const rows = computeSevenDayForecast(PICTON_SPOT, mask, '2026-05-01', 7);
     expect(rows).toHaveLength(7);
@@ -119,6 +119,22 @@ describe('groundTruth validator (two-timestamp dappled/clear transitions)', () =
       expect(r.predictedArrive).toMatch(/^\d{2}:\d{2}$/);
       expect(r.predictedLeave).toMatch(/^\d{2}:\d{2}$/);
       expect(r.directSunH[0]).toBeLessThanOrEqual(r.directSunH[1]);
+      expect(r.statusLabel).toBeUndefined();
+    }
+
+    const shadedMask: HorizonMask = {
+      spotId: PICTON_SPOT.id,
+      leaf: 'off',
+      binDeg: 1,
+      lo: new Array<number>(360).fill(75),
+      hi: new Array<number>(360).fill(75),
+    };
+    const zeroRows = computeSevenDayForecast(PICTON_SPOT, shadedMask, '2026-11-29', 3);
+    expect(zeroRows).toHaveLength(3);
+    for (const r of zeroRows) {
+      expect(r.directSunH).toEqual([0, 0]);
+      expect(r.predictedArrive).toBeNull();
+      expect(r.statusLabel).toBe('no clear-sun hours (leaf-on Oct 2022 lidar)');
     }
   });
 });

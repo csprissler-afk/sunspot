@@ -352,6 +352,8 @@ export function formatGroundTruthReport(
   return lines.join('\n');
 }
 
+export const ZERO_CLEAR_SUN_LABEL = 'no clear-sun hours (leaf-on Oct 2022 lidar)';
+
 function addDaysYmd(ymd: string, deltaDays: number): string {
   const match = DATE_RE.exec(ymd);
   if (!match) throw new Error(`Invalid date "${ymd}".`);
@@ -394,6 +396,11 @@ export function computeSevenDayForecast(
 
     const sr = firstStart(flatDay) ?? '—';
     const ss = lastEnd(flatDay) ?? '—';
+    const minH = Number(minDay.directSunH[0].toFixed(2));
+    const maxH = Number(maxDay.directSunH[1].toFixed(2));
+    const hasZeroClearSun =
+      (midDay.directSunH[0] === 0 && midDay.intervals.length === 0) ||
+      maxH <= 0.01;
 
     rows.push({
       date,
@@ -402,11 +409,9 @@ export function computeSevenDayForecast(
       predictedLeave: lastEnd(midDay),
       earliestArrive: firstStart(maxDay),
       latestLeave: lastEnd(maxDay),
-      directSunH: [
-        Number(minDay.directSunH[0].toFixed(2)),
-        Number(maxDay.directSunH[1].toFixed(2)),
-      ],
+      directSunH: [minH, maxH],
       clearEnergyKWhM2: Number(midDay.energyKWhM2.clear.toFixed(2)),
+      ...(hasZeroClearSun ? { statusLabel: ZERO_CLEAR_SUN_LABEL } : {}),
     });
   }
   return rows;

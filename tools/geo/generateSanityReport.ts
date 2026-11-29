@@ -13,6 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Spot } from '../../contracts/types.ts';
 import type {
+  LocalTerrainTilt,
+  LowCanopySnapResult,
   SpotSevenDayRow,
   SurfaceAnalysisResult,
 } from '../../src/geodata/types.ts';
@@ -67,7 +69,10 @@ export type StoredSpotMaskReport = {
   spotLabel: string;
   tz: string;
   spotGroundElevM: number;
+  spotGroundSampleCount: number;
   hEyeM: number;
+  localTilt: LocalTerrainTilt;
+  corridorSnap: Omit<LowCanopySnapResult, 'snappedLat' | 'snappedLon'>;
   combinedMask: SurfaceAnalysisResult['combinedMask'];
   terrainMask: SurfaceAnalysisResult['terrainMask'];
   dsmLocalMask: SurfaceAnalysisResult['dsmLocalMask'];
@@ -91,15 +96,23 @@ async function main(): Promise<void> {
   const spots = loadTestSpots();
   fs.mkdirSync(REPORTS_DIR, { recursive: true });
 
+  const canopyMapSvg = geodata.renderCanopyMapSvg(dsm1m, dtm1m, spots);
+  fs.writeFileSync(
+    path.join(REPORTS_DIR, 'canopy-map-40m.svg'),
+    canopyMapSvg,
+    'utf8',
+  );
+
   const startDate = parseStartDate(spots[0]!.tz);
   const year = startDate.slice(0, 4);
   const mdLines: string[] = [
     '# SunSpot Phase 3 — Geodata Sanity Report (Anonymized)',
     '',
     `- **Generated (UTC):** ${new Date().toISOString()}`,
-    '- **Zone 1 (0–100 m):** 1 m HRDEM DSM + 1 m HRDEM DTM',
-    '- **Zone 2 (100 m–2 km):** 2 m HRDEM mosaic DSM (combined) + 2 m mosaic DTM (separate terrain-only mask)',
+    '- **Zone 1 (0–100 m):** 1 m HRDEM DSM + 1 m HRDEM DTM (`z_ground` = 3×3 DTM mean, default `hEyeM = 0.4 m`, `d < 3.0 m` DSM requires canopy `≥ 1.5 m`)',
+    '- **Zone 2 (100 m–2 km):** 2 m HRDEM mosaic DSM (combined) + 2 m mosaic DTM (`d >= 3.0 m`, separate terrain-only mask)',
     '- **Leaf state on raw lidar observations:** `leaf: "unknown"` (2022-10-01..24 campaign window spans autumn transition without swath-level dates)',
+    '- **Canopy overview map:** `canopy-map-40m.svg` (40×40 m 1 m `DSM − DTM`, 5 m GPS rings, snap indicators)',
     '- **Privacy:** Exact coordinates redacted; spots identified strictly by ID/label.',
     '',
   ];
@@ -114,6 +127,22 @@ async function main(): Promise<void> {
       terrainRadiusM: 2000,
       datasetId: 'NRCAN-FHIMP-Quinte-2022-1m+8_2-mosaic-2m',
     });
+
+    const snapRaw = geodata.findNearestLowCanopySpot(spot, dsm1m, dtm1m, {
+      maxSearchM: 6,
+      maxCanopyM: 1.5,
+    });
+    const corridorSnap: Omit<LowCanopySnapResult, 'snappedLat' | 'snappedLon'> = {
+      found: snapRaw.found,
+      snappedEastM: snapRaw.snappedEastM,
+      snappedNorthM: snapRaw.snappedNorthM,
+      shiftM: snapRaw.shiftM,
+      directionDeg: snapRaw.directionDeg,
+      directionCompass: snapRaw.directionCompass,
+      canopyBeforeM: snapRaw.canopyBeforeM,
+      canopyAfterM: snapRaw.canopyAfterM,
+      lowCellsWithin5m: snapRaw.lowCellsWithin5m,
+    };
 
     const spotWithElev: Spot = {
       ...spot,
@@ -160,7 +189,10 @@ async function main(): Promise<void> {
       spotLabel: spot.label,
       tz: spot.tz,
       spotGroundElevM: Number(analysis.spotGroundElevM.toFixed(2)),
+      spotGroundSampleCount: analysis.spotGroundSampleCount,
       hEyeM: analysis.hEyeM,
+      localTilt: analysis.localTilt,
+      corridorSnap,
       combinedMask: analysis.combinedMask,
       terrainMask: analysis.terrainMask,
       dsmLocalMask: analysis.dsmLocalMask,
@@ -184,17 +216,24 @@ async function main(): Promise<void> {
     const terrainPeak = Math.max(...analysis.bins.map((b) => b.terrainElDeg));
     const combinedPeak = Math.max(...analysis.bins.map((b) => b.combinedElDeg));
 
+    const corridorDesc = !corridorSnap.found
+      ? 'no <1.5 m cell within 6 m'
+      : corridorSnap.shiftM <= 0.25
+        ? `already inside low corridor (${corridorSnap.canopyBeforeM.toFixed(2)} m)`
+        : `${corridorSnap.shiftM.toFixed(2)} m ${corridorSnap.directionCompass} (${corridorSnap.directionDeg.toFixed(0)}°, ΔE=${corridorSnap.snappedEastM.toFixed(1)} m, ΔN=${corridorSnap.snappedNorthM.toFixed(1)} m → ${corridorSnap.canopyAfterM.toFixed(2)} m)`;
+
     mdLines.push(
       `## ${spot.label} (\`${spot.id}\`)`,
-      `- **Ground elev (DTM):** ${analysis.spotGroundElevM.toFixed(1)} m | **Near-spot ≤2 m canopy max:** ${analysis.canopySummary.nearSpotCanopyM.toFixed(1)} m`,
+      `- **Ground elev (3×3 DTM mean, ${analysis.spotGroundSampleCount} cells):** ${analysis.spotGroundElevM.toFixed(2)} m | **Eye height:** ${analysis.hEyeM.toFixed(2)} m | **Local 5 m tilt:** ${analysis.localTilt.slopeDeg.toFixed(1)}° slope facing ${analysis.localTilt.aspectDeg.toFixed(0)}° (${analysis.localTilt.sampleCount} cells)`,
+      `- **Spot canopy & corridor:** ${corridorSnap.canopyBeforeM.toFixed(2)} m at spot | **<1.5 m cells within 5 m:** ${corridorSnap.lowCellsWithin5m} | **Nearest low corridor:** ${corridorDesc}`,
       `- **100 m Canopy (DSM − DTM):** median ${analysis.canopySummary.medianM.toFixed(1)} m, P90 ${analysis.canopySummary.p90M.toFixed(1)} m, max ${analysis.canopySummary.maxM.toFixed(1)} m, woody (≥1.5 m) ${analysis.canopySummary.woodyFractionPct.toFixed(0)}%`,
-      `- **Horizon peaks:** Combined ${combinedPeak.toFixed(1)}° | Terrain-only (DTM ≤2 km) ${terrainPeak.toFixed(1)}° | Zone 2 (2 m mosaic DSM) dominant bins: ${farDsmDominantBins}/360`,
+      `- **Horizon peaks:** Combined ${combinedPeak.toFixed(1)}° | Terrain-only (DTM 3 m–2 km) ${terrainPeak.toFixed(1)}° | Zone 2 (2 m mosaic DSM) dominant bins: ${farDsmDominantBins}/360`,
       `- **Cardinals (max combined vs terrain):** ${summarizeCardinals(analysis.bins)}`,
-      `- **Plots:** \`${spot.id}.canopy-hist.svg\`, \`${spot.id}.horizon.svg\``,
+      `- **Plots:** \`canopy-map-40m.svg\`, \`${spot.id}.canopy-hist.svg\`, \`${spot.id}.horizon.svg\``,
       '',
       `### Next 7 Days (${spot.tz})`,
-      '| Date | Sunrise–Sunset | Sun Arrives (band) | Sun Leaves (band) | Direct Sun [min, max] h | Clear kWh/m² |',
-      '|---|---|---|---|---|---:|',
+      '| Date | Sunrise–Sunset | Sun Arrives (band) | Sun Leaves (band) | Direct Sun [min, max] h | Clear kWh/m² | Status |',
+      '|---|---|---|---|---|---:|---|',
     );
 
     for (const row of forecast) {
@@ -206,8 +245,9 @@ async function main(): Promise<void> {
         row.predictedLeave && row.latestLeave
           ? `${row.predictedLeave} (to ${row.latestLeave})`
           : (row.predictedLeave ?? 'none');
+      const statusCell = row.statusLabel ?? 'ok';
       mdLines.push(
-        `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${row.clearEnergyKWhM2.toFixed(2)} |`,
+        `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${row.clearEnergyKWhM2.toFixed(2)} | ${statusCell} |`,
       );
     }
     mdLines.push('');
@@ -222,6 +262,9 @@ async function main(): Promise<void> {
         spotId: s.spotId,
         spotLabel: s.spotLabel,
         spotGroundElevM: s.spotGroundElevM,
+        hEyeM: s.hEyeM,
+        localTilt: s.localTilt,
+        corridorSnap: s.corridorSnap,
         canopySummary: s.canopySummary,
         sevenDayForecast: s.sevenDayForecast,
       })),

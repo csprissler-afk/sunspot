@@ -496,7 +496,8 @@ describe('Independent Verification — Phase 2 (Tier A Shadow Analyst & Contract
     expect(season.weeks).toHaveLength(22);
     expect(season.directSunH[0]).toBeLessThanOrEqual(season.directSunH[1]);
     expect(vm.day.energyKWhM2.clear).toBeGreaterThan(0);
-    expect(vm.dayTypicalEnergyKWhM2).toBeLessThan(vm.day.energyKWhM2.clear);
+    expect(vm.dayMaxTypicalEnergyKWhM2).toBeLessThan(vm.dayMax.energyKWhM2.clear);
+    expect(vm.dayMinTypicalEnergyKWhM2).toBeLessThanOrEqual(vm.dayMin.energyKWhM2.clear);
     expect(cov.crossedBinsCount).toBeGreaterThan(100);
 
     const decObs = classifyPointClassical({

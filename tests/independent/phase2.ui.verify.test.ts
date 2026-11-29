@@ -214,24 +214,31 @@ describe('Independent Verification — Phase 2 UI (3-screen SunSpotFlow + Option
 
     expect(container.textContent).toContain('Can I plant a full-sun plant here?');
     expect(container.textContent).toContain('Growing season (May–Sep)');
-    expect(container.textContent).toContain('Clear day (max possible)');
-    expect(container.textContent).toContain('Typical day (est., monthly average)');
-    expect(container.textContent).toContain('kWh/m²');
-    expect(container.textContent).toContain('W/m²');
-    expect(container.textContent).toContain('DLI');
+    expect(container.textContent).toContain('Not enough photos yet: between 0.0 and 15.4 h');
+    expect(container.textContent).toContain('Add a photo taken around');
+    expect(container.textContent).toContain(
+      "Daily energy and peak light will appear once more photos narrow today's sun range to 2 hours or less.",
+    );
+    expect(container.textContent).not.toContain('No direct sun reaches the spot on this date.');
     expect(container.textContent).toContain('EDT');
 
-    // Main visible path (outside closed <details>) must be jargon-free
+    // Main visible path (outside closed <details>) must be jargon-free and hide single-value energy tiles while span > 2 h
     const details = container.querySelector<HTMLDetailsElement>('details.analysis-details');
     expect(details).not.toBeNull();
     expect(details!.open).toBe(false);
+    expect(details!.textContent).toContain('Extreme mask bounds for 2026-06-21');
+    expect(details!.textContent).toContain('kWh/m²');
+    expect(details!.textContent).toContain('W/m²');
+    expect(details!.textContent).toContain('DLI');
     const mainClone = container.cloneNode(true) as HTMLElement;
     mainClone.querySelector('details.analysis-details')?.remove();
+    expect(mainClone.querySelectorAll('.analysis-day-panel .analysis-metric-tile')).toHaveLength(0);
+    expect(mainClone.textContent).not.toContain('Clear day (max possible)');
     expect(mainClone.textContent).not.toMatch(
       /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI|DHI)\b/i,
     );
 
-    // SVG Okabe-Ito greyscale-safe checks: patterns, >= 2 px strokes, non-color labels
+    // SVG Okabe-Ito greyscale-safe checks: patterns, >= 2 px axis strokes, non-color labels, zero curve paths inside uncertain bands
     const svg = container.querySelector('svg');
     expect(svg).not.toBeNull();
     const svgMarkup = svg!.outerHTML;
@@ -242,8 +249,13 @@ describe('Independent Verification — Phase 2 UI (3-screen SunSpotFlow + Option
     expect(svg!.querySelector('#sunspot-pat-sun')).not.toBeNull();
     expect(svg!.querySelector('#sunspot-pat-shade')).not.toBeNull();
     expect(svg!.querySelector('#sunspot-pat-uncertain')).not.toBeNull();
-    const curvePath = svg!.querySelector('path');
-    expect(Number(curvePath?.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2);
+    const axisLines = Array.from(svg!.querySelectorAll(':scope > line[stroke="#000000"]'));
+    expect(axisLines.length).toBeGreaterThanOrEqual(2);
+    for (const axis of axisLines) {
+      expect(Number(axis.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2);
+    }
+    expect(svg!.querySelectorAll('rect[data-band-kind="uncertain"]').length).toBeGreaterThan(0);
+    expect(svg!.querySelectorAll('path[data-segment-lit]')).toHaveLength(0);
 
     // Switch single-day tab to Sep 22 and confirm chart + hours update without error
     const sepBtn = Array.from(container.querySelectorAll('button')).find((b) =>

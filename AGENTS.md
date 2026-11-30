@@ -15,7 +15,8 @@ Read `SPEC.md` before doing anything. `/contracts` is the interface between agen
 | verifier | `.agents/agents/verifier.md` | inherit¹ | `/tests/independent` (read-only elsewhere) | Independently checks math and claims; never the builder's own tests |
 
 ¹ Repinned from `pro`/`flash` to `inherit` on 2026-11-29 (Phase 3B gate): the Gemini individual quota was
-exhausted (429, ~140 h reset), so these agents run on the lead's current model. solar-engine, geodata and
+exhausted (429, ~140 h reset), so these agents run on the lead's current model (the `model:` line is removed
+from their `.agents/agents/*.md` frontmatter; `model: inherit` did not take effect). solar-engine, geodata and
 photo-intake stay on Gemini unless needed.
 
 ## How work flows

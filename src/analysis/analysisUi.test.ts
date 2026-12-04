@@ -2,6 +2,12 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  HORIZON_MASK_BINS,
+  type HorizonMask,
+  type OccluderKind,
+  type Spot,
+} from '@contracts/types';
 import { createFixtureSet } from '@src/intake/__fixtures__/generateFixtures';
 import { createEmptyHorizonMask } from './maskUpdater';
 import { buildSeasonViewModel } from './seasonPresenter';
@@ -218,7 +224,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     const mainClone = container.cloneNode(true) as HTMLElement;
     mainClone.querySelector('details.analysis-details')?.remove();
     expect(mainClone.textContent).not.toMatch(
-      /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI)\b/i,
+      /\b(EXIF|UTC|SVF|azimuth|irradiance|homography|DNI|DHI)\b/i,
     );
 
     // SVG Okabe-Ito greyscale-safe checks: <pattern> fills + legend + zero curves in uncertain bands
@@ -230,9 +236,12 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     expect(container.textContent).toContain('? Uncertain (needs photo — no curve)');
     assertNoCurveInUncertainBands(svg!);
 
-    // Details contains leaf schedule override + opt-in Gemini toggle + SVF
+    // Details contains leaf schedule override + opt-in Gemini toggle + SVF + DLI gloss + Data sources + lidar loader
     expect(detailsEl!.textContent).toContain('May 20 – Oct 20');
     expect(detailsEl!.textContent).toContain('SVF');
+    expect(detailsEl!.textContent).toContain('Daily Light Integral');
+    expect(detailsEl!.textContent).toContain('Data sources');
+    expect(detailsEl!.textContent).toContain('Load precomputed lidar prior (.json)');
     expect(detailsEl!.textContent).toContain('Check crops with Gemini');
 
     // Zero unexpected network requests across the entire 3-screen flow!
@@ -453,6 +462,192 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     expect(container.textContent).not.toContain('The source image could not be decoded.');
     expect(container.textContent).toContain("We couldn't open one of those photos.");
     expect(container.textContent).toContain('Try picking the original photo');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('renders Filtered (bare branches) band + dual high/low curves on Dec 21 leaf-off vegetation, and zero filtered bands for structure or Jun 21 leaf-on', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+      true;
+
+    const picton: Spot = {
+      id: 'picton-dec-filtered',
+      lat: 44.0084,
+      lon: -77.1406,
+      elevM: 80,
+      tz: 'America/Toronto',
+      heightAboveGroundM: 0,
+    };
+
+    const makeMaskWithOccluder = (
+      leaf: 'on' | 'off',
+      occluderKind: OccluderKind,
+      withUncertainSlice = false,
+    ): HorizonMask => {
+      const lo = new Array<number>(HORIZON_MASK_BINS).fill(35);
+      const hi = new Array<number>(HORIZON_MASK_BINS).fill(35);
+      if (withUncertainSlice) {
+        // Morning slice (135..150) stays uncertain [0, 90] to verify 0 overlap in uncertain bands
+        for (let a = 135; a <= 150; a++) {
+          lo[a] = 0;
+          hi[a] = 90;
+        }
+      }
+      return {
+        spotId: picton.id,
+        leaf,
+        binDeg: 1,
+        lo,
+        hi,
+        occluder: new Array<OccluderKind>(HORIZON_MASK_BINS).fill(occluderKind),
+        terrainElDeg: new Array<number>(HORIZON_MASK_BINS).fill(2),
+      };
+    };
+
+    const vegOn = makeMaskWithOccluder('on', 'vegetation');
+    const vegOff = makeMaskWithOccluder('off', 'vegetation');
+    const structOff = makeMaskWithOccluder('off', 'structure');
+    const vegOffWithUncertain = makeMaskWithOccluder('off', 'vegetation', true);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const renderVm = async (
+      vm: ReturnType<typeof buildSeasonViewModel>,
+      dateStr: string,
+      leafMode: 'always-off' | 'pec-default',
+    ) => {
+      await act(async () => {
+        root.render(
+          createElement(SunResultCard, {
+            viewModel: vm,
+            analyzedPhotos: [],
+            leafConfig: { mode: leafMode },
+            selectedDate: dateStr,
+            heightAboveGroundM: 0,
+            onChangeDate: () => {},
+            onChangeLeafConfig: () => {},
+            onChangeHeightM: () => {},
+            onRunGemini: async () => {},
+            geminiBusy: false,
+            onAddMorePhotos: () => {},
+            onAdjustSpotTap: () => {},
+            onStartOver: () => {},
+          }),
+        );
+      });
+    };
+
+    // 1. Dec 21 under leaf-off 'vegetation' mask
+    const decVegVm = buildSeasonViewModel(picton, vegOn, vegOff, {
+      year: 2026,
+      representativeDate: '2026-12-21',
+      currentDate: '2026-11-29',
+      forceLeaf: 'off',
+    });
+    expect(decVegVm.daySeriesFiltered?.some(Boolean)).toBe(true);
+    await renderVm(decVegVm, '2026-12-21', 'always-off');
+
+    const vegSvg = container.querySelector<SVGSVGElement>('.analysis-day-panel svg')!;
+    expect(vegSvg).not.toBeNull();
+    expect(vegSvg.querySelector('#sunspot-pat-filtered')).not.toBeNull();
+    expect(vegSvg.getAttribute('aria-label')).toContain(
+      'light through bare branches: between evergreen and leafless',
+    );
+    expect(container.textContent).toContain('Filtered (bare branches)');
+    expect(container.textContent).toContain(
+      'light through bare branches: between evergreen and leafless',
+    );
+
+    const filteredBands = vegSvg.querySelectorAll('rect[data-band-kind="filtered"]');
+    expect(filteredBands.length).toBeGreaterThanOrEqual(1);
+
+    const highPaths = Array.from(vegSvg.querySelectorAll('path[data-segment-kind="filtered-high"]'));
+    const lowPaths = Array.from(vegSvg.querySelectorAll('path[data-segment-kind="filtered-low"]'));
+    expect(highPaths.length).toBeGreaterThanOrEqual(1);
+    expect(lowPaths.length).toBeGreaterThanOrEqual(1);
+    expect(Number(highPaths[0]!.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2.5);
+    expect(Number(lowPaths[0]!.getAttribute('stroke-width'))).toBeGreaterThanOrEqual(2);
+    expect(lowPaths[0]!.getAttribute('stroke-dasharray')).toBeTruthy();
+
+    // Verify chart peak range matches Clear day tile's rounded Peak range
+    const filteredPeakLow = Math.round(
+      Math.max(
+        ...decVegVm.dayMin.series
+          .filter((_, idx) => decVegVm.daySeriesFiltered?.[idx])
+          .map((pt) => pt.wM2),
+      ),
+    );
+    const filteredPeakHigh = Math.round(
+      Math.max(
+        ...decVegVm.dayMax.series
+          .filter((_, idx) => decVegVm.daySeriesFiltered?.[idx])
+          .map((pt) => pt.wM2),
+      ),
+    );
+    const clearTile = container.querySelector('.analysis-day-panel .analysis-metric-tile')!;
+    expect(clearTile.textContent).toContain(
+      `Peak ${Math.round(decVegVm.dayMin.peakWM2)}–${Math.round(decVegVm.dayMax.peakWM2)} W/m²`,
+    );
+    expect(filteredPeakLow).toBe(Math.round(decVegVm.dayMin.peakWM2));
+    expect(filteredPeakHigh).toBe(Math.round(decVegVm.dayMax.peakWM2));
+
+    // Also verify filtered curves NEVER overlap uncertain bands when an uncertain slice exists
+    const decVegUncertainVm = buildSeasonViewModel(picton, vegOn, vegOffWithUncertain, {
+      year: 2026,
+      representativeDate: '2026-12-21',
+      currentDate: '2026-11-29',
+      forceLeaf: 'off',
+    });
+    await renderVm(decVegUncertainVm, '2026-12-21', 'always-off');
+    const uSvg = container.querySelector<SVGSVGElement>('.analysis-day-panel svg')!;
+    const uBands = Array.from(uSvg.querySelectorAll('rect[data-band-kind="uncertain"]')).map((r) => ({
+      x1: Number(r.getAttribute('data-x-start')),
+      x2: Number(r.getAttribute('data-x-end')),
+    }));
+    expect(uBands.length).toBeGreaterThanOrEqual(1);
+    for (const p of uSvg.querySelectorAll('path[data-segment-kind], path[data-segment-lit]')) {
+      const xs = Array.from(
+        (p.getAttribute('d') ?? '').matchAll(/[ML]\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g),
+      ).map((m) => Number(m[1]));
+      const segMin = Math.min(...xs);
+      const segMax = Math.max(...xs);
+      for (const b of uBands) {
+        const overlap = Math.min(segMax, b.x2) - Math.max(segMin, b.x1);
+        expect(overlap).toBeLessThanOrEqual(0.15);
+      }
+    }
+
+    // 2. Same geometry tagged 'structure' on Dec 21 -> ZERO filtered bands
+    const decStructVm = buildSeasonViewModel(picton, structOff, structOff, {
+      year: 2026,
+      representativeDate: '2026-12-21',
+      currentDate: '2026-11-29',
+      forceLeaf: 'off',
+    });
+    expect(decStructVm.daySeriesFiltered?.some(Boolean)).toBe(false);
+    await renderVm(decStructVm, '2026-12-21', 'always-off');
+    const structSvg = container.querySelector<SVGSVGElement>('.analysis-day-panel svg')!;
+    expect(structSvg.querySelectorAll('rect[data-band-kind="filtered"]')).toHaveLength(0);
+    expect(structSvg.querySelectorAll('path[data-segment-kind="filtered-high"]')).toHaveLength(0);
+    expect(structSvg.querySelectorAll('path[data-segment-kind="filtered-low"]')).toHaveLength(0);
+    expect(container.textContent).not.toContain('Filtered (bare branches)');
+
+    // 3. Leaf-on Jun 21 -> ZERO filtered bands
+    const junVegVm = buildSeasonViewModel(picton, vegOn, vegOff, {
+      year: 2026,
+      representativeDate: '2026-06-21',
+      currentDate: '2026-06-21',
+    });
+    expect(junVegVm.daySeriesFiltered?.some(Boolean)).toBe(false);
+    await renderVm(junVegVm, '2026-06-21', 'pec-default');
+    const junSvg = container.querySelector<SVGSVGElement>('.analysis-day-panel svg')!;
+    expect(junSvg.querySelectorAll('rect[data-band-kind="filtered"]')).toHaveLength(0);
+    expect(junSvg.querySelectorAll('path[data-segment-kind="filtered-high"]')).toHaveLength(0);
+    expect(junSvg.querySelectorAll('path[data-segment-kind="filtered-low"]')).toHaveLength(0);
 
     await act(async () => {
       root.unmount();

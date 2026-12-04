@@ -72,6 +72,8 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
         dominantZone: isForest ? 'dsm-100m' : 'dsm-2km',
         obstacleDistM: isForest ? 25 : 1500,
         obstacleHeightAboveSpotM: isForest ? 15 : 65,
+        occluder: isForest ? 'vegetation' : 'terrain',
+        dsmRoughnessM: isForest ? 1.1 : null,
       };
     });
 

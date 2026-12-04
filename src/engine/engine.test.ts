@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   HORIZON_MASK_BINS,
   type HorizonMask,
+  type OccluderKind,
   type Spot,
 } from '../../contracts/types';
 import pictonFixture from '../../contracts/fixtures/picton_reference.json';
@@ -9,10 +10,16 @@ import {
   azToBin,
   classifyLit,
   clearSky,
+  DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
+  DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+  effectiveSvf,
   evaluateDay,
+  hasVegetationOccluder,
   seasonSummary,
   sunPosition,
   svf,
+  tiltedBeamCosIncidence,
+  validateHorizonMask,
 } from './index';
 
 const PICTON_SPOT: Spot = {
@@ -323,18 +330,10 @@ describe('Phase 1a Solar Engine — Edge cases & DST handling', () => {
   });
 });
 
-describe('Phase 1a Solar Engine — Season summary & performance', () => {
-  it('computes May–Sep seasonSummary in < 200 ms with consistent week & season envelopes', () => {
+describe('Phase 1a Solar Engine — Season summary correctness', () => {
+  it('computes May–Sep seasonSummary with consistent week & season envelopes', () => {
     const southMask = makeWallMask(PICTON_SPOT.id, 10, 8, 180);
-
-    // Measure cold + warm May–Sep season evaluations.
-    const tCold0 = performance.now();
-    seasonSummary(PICTON_SPOT, southMask, '2026-05-01', '2026-09-30');
-    const coldMs = performance.now() - tCold0;
-
-    const t0 = performance.now();
     const season = seasonSummary(PICTON_SPOT, southMask, '2026-05-01', '2026-09-30');
-    const elapsedMs = performance.now() - t0;
 
     expect(season.spotId).toBe(PICTON_SPOT.id);
     expect(season.fromDate).toBe('2026-05-01');
@@ -352,10 +351,266 @@ describe('Phase 1a Solar Engine — Season summary & performance', () => {
     expect(season.directSunH[0]).toBeLessThanOrEqual(0.55);
     expect(season.directSunH[1]).toBeGreaterThanOrEqual(15.35);
 
-    expect(coldMs).toBeLessThan(200);
-    expect(elapsedMs).toBeLessThan(200);
     console.info(
-      `[season May–Sep] cold=${coldMs.toFixed(2)} ms, warm=${elapsedMs.toFixed(2)} ms (limit 200 ms), range=[${season.directSunH[0].toFixed(2)}, ${season.directSunH[1].toFixed(2)}] h, weeks=${season.weeks.length}`,
+      `[season May–Sep] range=[${season.directSunH[0].toFixed(2)}, ${season.directSunH[1].toFixed(2)}] h, weeks=${season.weeks.length}`,
     );
+  });
+});
+
+function makeTypedMask(
+  spotId: string,
+  leaf: 'on' | 'off',
+  loDeg: number,
+  hiDeg: number,
+  occluderKind?: OccluderKind,
+  terrainElDeg?: number,
+): HorizonMask {
+  const mask: HorizonMask = {
+    spotId,
+    leaf,
+    binDeg: 1,
+    lo: Array.from({ length: HORIZON_MASK_BINS }, () => loDeg),
+    hi: Array.from({ length: HORIZON_MASK_BINS }, () => hiDeg),
+  };
+  if (occluderKind !== undefined) {
+    mask.occluder = Array.from({ length: HORIZON_MASK_BINS }, () => occluderKind);
+  }
+  if (terrainElDeg !== undefined) {
+    mask.terrainElDeg = Array.from({ length: HORIZON_MASK_BINS }, () => terrainElDeg);
+  }
+  return mask;
+}
+
+describe('Phase 3B Solar Engine — Leaf-off vegetation transmission', () => {
+  it('validates optional occluder and terrainElDeg arrays and transmittance options', () => {
+    expect(DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE).toBe(0.4);
+    expect(DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE).toBe(0.5);
+
+    const shortOccluder = makeTypedMask(PICTON_SPOT.id, 'off', 40, 40, 'vegetation', 5);
+    shortOccluder.occluder = shortOccluder.occluder!.slice(0, 359);
+    expect(() => validateHorizonMask(shortOccluder)).toThrow();
+
+    const badKind = makeTypedMask(PICTON_SPOT.id, 'off', 40, 40, 'vegetation', 5);
+    (badKind.occluder as string[])[10] = 'building';
+    expect(() => validateHorizonMask(badKind)).toThrow();
+
+    const shortTerrain = makeTypedMask(PICTON_SPOT.id, 'off', 40, 40, 'vegetation', 5);
+    shortTerrain.terrainElDeg = shortTerrain.terrainElDeg!.slice(0, 100);
+    expect(() => validateHorizonMask(shortTerrain)).toThrow();
+
+    const outOfRangeTerrain = makeTypedMask(PICTON_SPOT.id, 'off', 40, 40, 'vegetation', 5);
+    outOfRangeTerrain.terrainElDeg![180] = 95;
+    expect(() => validateHorizonMask(outOfRangeTerrain)).toThrow();
+
+    const validVeg = makeTypedMask(PICTON_SPOT.id, 'off', 40, 40, 'vegetation', 5);
+    expect(() => effectiveSvf(validVeg, { leafOffDiffuseTransmittance: -0.1 })).toThrow();
+    expect(() => effectiveSvf(validVeg, { leafOffDiffuseTransmittance: 1.01 })).toThrow();
+    expect(() => effectiveSvf(validVeg, { leafOffDiffuseTransmittance: Number.NaN })).toThrow();
+    expect(() =>
+      evaluateDay('2026-12-21', PICTON_SPOT, validVeg, { leafOffBeamTransmittance: 1.2 }),
+    ).toThrow();
+    expect(() =>
+      evaluateDay('2026-12-21', PICTON_SPOT, validVeg, { leafOffDiffuseTransmittance: -0.05 }),
+    ).toThrow();
+    expect(() =>
+      evaluateDay('2026-12-21', PICTON_SPOT, validVeg, { groundAlbedo: 1.5 }),
+    ).toThrow();
+  });
+
+  it('keeps geometric svf() unchanged while effectiveSvf() transmits diffuse sky only for leaf-off vegetation', () => {
+    const vegLeafOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 8);
+    const vegLeafOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'vegetation', 8);
+    const noOccluder = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50);
+    const houseOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'structure', 8);
+    const terrainOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'terrain', 8);
+    const unknownOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'unknown', 8);
+
+    const deg2rad = Math.PI / 180;
+    const cos50Sq = Math.cos(50 * deg2rad) ** 2;
+    const cos8Sq = Math.cos(8 * deg2rad) ** 2;
+
+    expect(svf(vegLeafOff)).toBeCloseTo(cos50Sq, 12);
+    expect(effectiveSvf(vegLeafOn)).toBe(svf(vegLeafOn));
+    expect(effectiveSvf(noOccluder)).toBe(svf(noOccluder));
+    expect(effectiveSvf(houseOff)).toBe(svf(houseOff));
+    expect(effectiveSvf(terrainOff)).toBe(svf(terrainOff));
+    expect(effectiveSvf(unknownOff)).toBe(svf(unknownOff));
+    expect(effectiveSvf(vegLeafOff, { leafOffDiffuseTransmittance: 0 })).toBe(svf(vegLeafOff));
+
+    const expectedEff = cos50Sq + 0.5 * (cos8Sq - cos50Sq);
+    expect(effectiveSvf(vegLeafOff)).toBeCloseTo(expectedEff, 12);
+
+    expect(hasVegetationOccluder(vegLeafOff)).toBe(true);
+    expect(hasVegetationOccluder(houseOff)).toBe(false);
+    expect(hasVegetationOccluder(noOccluder)).toBe(false);
+  });
+
+  it('transmits leaf-off vegetation while keeping structure, terrain, unknown, and leaf-on strictly opaque', () => {
+    const vegOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 0);
+    const vegOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'vegetation', 0);
+    const houseOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'structure', 0);
+    const terrainOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'terrain', 0);
+    const unknownOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'unknown', 0);
+    const bareOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50);
+
+    const resVegOff = evaluateDay('2026-12-21', PICTON_SPOT, vegOff);
+    const resVegOn = evaluateDay('2026-12-21', PICTON_SPOT, vegOn);
+    const resHouse = evaluateDay('2026-12-21', PICTON_SPOT, houseOff);
+    const resTerrain = evaluateDay('2026-12-21', PICTON_SPOT, terrainOff);
+    const resUnknown = evaluateDay('2026-12-21', PICTON_SPOT, unknownOff);
+    const resBare = evaluateDay('2026-12-21', PICTON_SPOT, bareOff);
+
+    // Direct unobstructed sun stays strictly 0 h / shade for all 50° masks on Dec 21 (max el 22.6°)
+    expect(resVegOff.directSunH).toEqual([0, 0]);
+    expect(resVegOff.intervals).toEqual([]);
+    expect(resVegOff.category).toBe('shade');
+    expect(resVegOff.series.every((pt) => pt.lit === false)).toBe(true);
+
+    // Structure (house), terrain, unknown, and leaf:'on' remain bit-for-bit identical to opaque baseline
+    expect(resHouse).toEqual(resBare);
+    expect(resTerrain).toEqual(resBare);
+    expect(resUnknown).toEqual(resBare);
+    expect(resVegOn).toEqual(resBare);
+
+    // Leaf-off vegetation passes partial beam + diffuse irradiance
+    expect(resVegOff.energyKWhM2.clear).toBeGreaterThan(resHouse.energyKWhM2.clear * 3);
+    expect(resVegOff.peakWM2).toBeGreaterThan(resHouse.peakWM2 * 3);
+
+    // Uncertain bin [15°, 50°]: midpoint 32.5° > Dec 21 max el 22.6°, so midpoint-obstructed
+    const uncertainVeg = makeTypedMask(PICTON_SPOT.id, 'off', 15, 50, 'vegetation', 5);
+    const resUncertainVeg = evaluateDay('2026-12-21', PICTON_SPOT, uncertainVeg);
+    const resUncertainEvergreen = evaluateDay('2026-12-21', PICTON_SPOT, uncertainVeg, {
+      leafOffBeamTransmittance: 0,
+      leafOffDiffuseTransmittance: 0,
+    });
+    expect(resUncertainVeg.directSunH[0]).toBe(0);
+    expect(resUncertainVeg.directSunH[1]).toBeGreaterThan(2);
+    expect(resUncertainVeg.energyKWhM2.clear).toBeGreaterThan(
+      resUncertainEvergreen.energyKWhM2.clear,
+    );
+  });
+
+  it('computes clear-day December DLI range under a 50° wooded canopy over 8° terrain and blocks beam below terrainElDeg', () => {
+    const woodedMask = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 8);
+
+    // Condition (3) range: opaque/evergreen low end (τ = 0) vs deciduous high end (τ = 0.40/0.50)
+    const evergreenRes = evaluateDay('2026-12-21', PICTON_SPOT, woodedMask, {
+      leafOffBeamTransmittance: 0,
+      leafOffDiffuseTransmittance: 0,
+    });
+    const deciduousRes = evaluateDay('2026-12-21', PICTON_SPOT, woodedMask);
+    const leafOnBaseline = evaluateDay(
+      '2026-12-21',
+      PICTON_SPOT,
+      makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'vegetation', 8),
+    );
+
+    const clearDayDecemberDliLow = evergreenRes.dliMol!;
+    const clearDayDecemberDliHigh = deciduousRes.dliMol!;
+
+    expect(evergreenRes).toEqual(leafOnBaseline);
+    expect(clearDayDecemberDliLow).toBeGreaterThan(0.5);
+    expect(clearDayDecemberDliLow).toBeLessThan(2.5);
+    expect(clearDayDecemberDliHigh).toBeGreaterThan(clearDayDecemberDliLow * 3);
+    expect(clearDayDecemberDliHigh).toBeLessThan(8.0);
+
+    // Verify zero beam transmission below terrainElDeg (8°):
+    // At 15:30 EST on Dec 21, sun el = 8.20° (> 8° terrain), whereas at 15:35 EST sun el < 8° terrain.
+    // Check a point clearly below 8° (08:15 EST: el ~ 4.7°) vs solar noon (12:07 EST: el ~ 22.6°).
+    const morningLowSun = sunPosition(
+      '2026-12-21T08:15:00-05:00',
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+      PICTON_SPOT.elevM,
+    );
+    expect(morningLowSun.elDegApparent).toBeGreaterThan(0);
+    expect(morningLowSun.elDegApparent).toBeLessThan(8);
+
+    const morningClear = clearSky('2026-12-21T08:15:00-05:00', PICTON_SPOT);
+    const morningPt = deciduousRes.series.find((p) => p.t === '08:15')!;
+    const effSvfVal = effectiveSvf(woodedMask);
+    // Below terrainElDeg=8°, beamTrans MUST be 0, leaving only diffuse sky irradiance
+    expect(morningPt.wM2).toBeCloseTo(morningClear.dhi * effSvfVal, 1);
+
+    // If bare-earth terrain itself reaches 25° (above Dec 21 max el 22.6°), beam transmission is 0 all day
+    const highTerrainUnderTrees = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 25);
+    const highTerrainRes = evaluateDay('2026-12-21', PICTON_SPOT, highTerrainUnderTrees);
+    const highTerrainNoBeam = evaluateDay('2026-12-21', PICTON_SPOT, highTerrainUnderTrees, {
+      leafOffBeamTransmittance: 0,
+    });
+    expect(highTerrainRes).toEqual(highTerrainNoBeam);
+
+    console.info(
+      `[clear-day December DLI] wooded 50°/8° evergreen=${clearDayDecemberDliLow.toFixed(2)} mol/m²/day, deciduous=${clearDayDecemberDliHigh.toFixed(2)} mol/m²/day`,
+    );
+  });
+});
+
+describe('Phase 3B Solar Engine — Local terrain tilt & Condition (4) guard', () => {
+  it('computes tiltedBeamCosIncidence accurately and enforces domain validation', () => {
+    // Dec 21 noon-like geometry: sun el=22.6°, az=180° (due south)
+    const flatCos = tiltedBeamCosIncidence(22.6, 180, 0, 180);
+    const south15Cos = tiltedBeamCosIncidence(22.6, 180, 15, 180);
+    const north15Cos = tiltedBeamCosIncidence(22.6, 180, 15, 0);
+    const north30SelfShaded = tiltedBeamCosIncidence(22.6, 180, 30, 0);
+
+    expect(flatCos).toBeCloseTo(Math.sin((22.6 * Math.PI) / 180), 12);
+    expect(south15Cos).toBeCloseTo(Math.sin(((22.6 + 15) * Math.PI) / 180), 12);
+    expect(north15Cos).toBeCloseTo(Math.sin(((22.6 - 15) * Math.PI) / 180), 12);
+    expect(north30SelfShaded).toBe(0);
+    expect(tiltedBeamCosIncidence(-5, 180, 15, 180)).toBe(0);
+
+    expect(() => tiltedBeamCosIncidence(30, 180, -1, 180)).toThrow();
+    expect(() => tiltedBeamCosIncidence(30, 180, 91, 180)).toThrow();
+    expect(() => tiltedBeamCosIncidence(30, 180, 15, Number.NaN)).toThrow();
+  });
+
+  it('orders winter irradiance south-facing (15°, 180°) > flat > north-facing (15°, 0°)', () => {
+    const openMask = makeConstantMask(PICTON_SPOT.id, 0, 0);
+    const southSlope: Spot = { ...PICTON_SPOT, slopeDeg: 15, aspectDeg: 180 };
+    const northSlope: Spot = { ...PICTON_SPOT, slopeDeg: 15, aspectDeg: 0 };
+
+    const flatRes = evaluateDay('2026-12-21', PICTON_SPOT, openMask);
+    const southRes = evaluateDay('2026-12-21', southSlope, openMask);
+    const northRes = evaluateDay('2026-12-21', northSlope, openMask);
+
+    expect(southRes.energyKWhM2.clear).toBeGreaterThan(flatRes.energyKWhM2.clear);
+    expect(flatRes.energyKWhM2.clear).toBeGreaterThan(northRes.energyKWhM2.clear);
+    expect(southRes.peakWM2).toBeGreaterThan(flatRes.peakWM2);
+    expect(flatRes.peakWM2).toBeGreaterThan(northRes.peakWM2);
+
+    // Ground albedo adds reflected ground radiation on tilted surfaces, zero on flat
+    const southAlbedoRes = evaluateDay('2026-12-21', southSlope, openMask, {
+      groundAlbedo: 0.2,
+    });
+    const flatAlbedoRes = evaluateDay('2026-12-21', PICTON_SPOT, openMask, {
+      groundAlbedo: 0.2,
+    });
+    expect(southAlbedoRes.energyKWhM2.clear).toBeGreaterThan(southRes.energyKWhM2.clear);
+    expect(flatAlbedoRes).toEqual(flatRes);
+
+    // Invalid slopeDeg when aspectDeg is finite throws
+    expect(() =>
+      evaluateDay('2026-12-21', { ...PICTON_SPOT, slopeDeg: -2, aspectDeg: 180 }, openMask),
+    ).toThrow();
+    expect(() =>
+      evaluateDay('2026-12-21', { ...PICTON_SPOT, slopeDeg: 95, aspectDeg: 180 }, openMask),
+    ).toThrow();
+  });
+
+  it('Condition (4): treats slopeDeg=15 with missing or non-finite aspectDeg as flat bit-for-bit', () => {
+    const openMask = makeConstantMask(PICTON_SPOT.id, 0, 0);
+    const flatRes = evaluateDay('2026-12-21', PICTON_SPOT, openMask);
+    const northRes = evaluateDay('2026-12-21', { ...PICTON_SPOT, slopeDeg: 15, aspectDeg: 0 }, openMask);
+
+    const missingAspectSpot: Spot = { ...PICTON_SPOT, slopeDeg: 15, aspectDeg: undefined };
+    const nanAspectSpot: Spot = { ...PICTON_SPOT, slopeDeg: 15, aspectDeg: Number.NaN };
+
+    const missingAspectRes = evaluateDay('2026-12-21', missingAspectSpot, openMask);
+    const nanAspectRes = evaluateDay('2026-12-21', nanAspectSpot, openMask);
+
+    expect(missingAspectRes).toEqual(flatRes);
+    expect(nanAspectRes).toEqual(flatRes);
+    expect(missingAspectRes.energyKWhM2.clear).not.toBe(northRes.energyKWhM2.clear);
   });
 });

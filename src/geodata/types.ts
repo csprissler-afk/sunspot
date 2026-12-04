@@ -3,8 +3,11 @@ import type {
   HorizonMask,
   LeafState,
   Observation,
+  OccluderKind,
   Spot,
 } from '../../contracts/types.ts';
+
+export type { OccluderKind };
 
 /**
  * Supported horizontal coordinate reference systems for `SurfaceGrid`:
@@ -87,6 +90,20 @@ export type MaskFromSurfaceOptions = {
   leafReason?: string;
   /** Configurable assumption overrides (all default to `0`). */
   assumptions?: Partial<SurfacePriorAssumptions>;
+  /** Shorthand override for `assumptions.canopyThresholdM` (default `1.5` m above DTM). */
+  canopyThresholdM?: number;
+  /**
+   * Max 3×3 DSM ordinary least-squares plane-fit RMS residual (m) for classifying an
+   * elevated obstacle as a planar `'structure'` (100% opaque, default `0.20`).
+   */
+  structureMaxResidualM?: number;
+  /**
+   * Min 3×3 DSM ordinary least-squares plane-fit RMS residual (m) for classifying an
+   * elevated obstacle with >= 7/9 valid elevated cells as `'vegetation'` (eligible for
+   * leaf-off transmission, default `0.50`). Residuals in `(structureMaxResidualM, vegetationMinResidualM)`
+   * classify conservatively as `'unknown'` (100% opaque).
+   */
+  vegetationMinResidualM?: number;
   /** Dataset identifier recorded on emitted `Observation.source.dataset`. */
   datasetId?: string;
   /** ISO 8601 UTC timestamp for emitted `Observation.utc`. */
@@ -116,6 +133,10 @@ export type AzimuthHorizonBin = {
   dominantZone: DominantHorizonZone;
   obstacleDistM: number | null;
   obstacleHeightAboveSpotM: number | null;
+  /** Dominant occluder class for this bin; only `'vegetation'` may transmit in leaf-off. */
+  occluder: OccluderKind;
+  /** Local 3×3 DSM OLS plane-fit RMS residual (m) of the evaluated patch, or `null` for terrain/insufficient cells. */
+  dsmRoughnessM: number | null;
 };
 
 export type CanopyHistogramBin = {
@@ -182,6 +203,10 @@ export type SurfaceAnalysisResult = {
   localTilt: LocalTerrainTilt;
   /** 360 x 1 deg contract-compliant `geodata` observations (`leaf: 'unknown'` by default). */
   observations: Observation[];
+  /** Leaf-on seeded horizon mask (`leaf: 'on'`, carrying `occluder` and `terrainElDeg`). */
+  leafOnMask: HorizonMask;
+  /** Leaf-off seeded horizon mask (`leaf: 'off'`, carrying `occluder` and `terrainElDeg`). */
+  leafOffMask: HorizonMask;
   /** Combined Zone 1 (1 m DSM 100 m) + Zone 2 (2 m mosaic DSM 2 km) horizon mask. */
   combinedMask: HorizonMask;
   /** Separate bare-earth DTM-only horizon mask (1 m DTM >= 3 m + 2 m mosaic DTM 2 km). */
@@ -201,6 +226,8 @@ export type SurfaceAnalysisResult = {
     dtmVerticalErrorM: number;
     minTerrainDistanceM: number;
     nearCanopyMinM: number;
+    structureMaxResidualM: number;
+    vegetationMinResidualM: number;
   };
 };
 

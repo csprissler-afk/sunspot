@@ -109,7 +109,7 @@ export function epsg3979ConvergenceDeg(lonDeg: number): number {
   return EPSG3979_CONE_N * (wrapLonDeg(lonDeg) - LCC_LON0_RAD * RAD2DEG);
 }
 
-/** Point map scale factor `k` at `latDeg` in `EPSG:3979` (`~1.012` at 44°N). */
+/** Point map scale factor `k` at `latDeg` in `EPSG:3979` (`~1.022` at 44°N). */
 export function epsg3979ScaleFactor(latDeg: number): number {
   const latRad = latDeg * DEG2RAD;
   const rho = GRS80_A * LCC_F * Math.pow(lccT(latRad), EPSG3979_CONE_N);

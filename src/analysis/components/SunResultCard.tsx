@@ -27,7 +27,91 @@ export type SunResultCardProps = {
   onAddMorePhotos: () => void;
   onAdjustSpotTap: () => void;
   onStartOver: () => void;
+  lidarPriorLabel?: string;
+  lidarPriorError?: string;
+  onSelectLidarPriorFile?: (file: File) => void;
+  onClearLidarPrior?: () => void;
+  workerBusy?: boolean;
 };
+
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+function formatMonthsRangePlain(
+  months: readonly number[],
+  firstMonth: number | null,
+): string {
+  if (months.length === 0) return 'sunnier months';
+  const unique = Array.from(new Set(months)).filter((m) => m >= 1 && m <= 12);
+  if (unique.length === 1) return MONTH_NAMES[unique[0]! - 1]!;
+  const anchor = firstMonth ?? unique[0]!;
+  const ordered = [...unique].sort(
+    (a, b) => ((a - anchor + 12) % 12) - ((b - anchor + 12) % 12),
+  );
+  const runs: number[][] = [];
+  let cur: number[] = [ordered[0]!];
+  for (let i = 1; i < ordered.length; i++) {
+    if ((cur[cur.length - 1]! % 12) + 1 === ordered[i]!) {
+      cur.push(ordered[i]!);
+    } else {
+      runs.push(cur);
+      cur = [ordered[i]!];
+    }
+  }
+  runs.push(cur);
+  const labels = runs.map((r) =>
+    r.length === 1
+      ? MONTH_NAMES[r[0]! - 1]!
+      : `${MONTH_NAMES[r[0]! - 1]!}–${MONTH_NAMES[r[r.length - 1]! - 1]!}`,
+  );
+  if (labels.length === 1) return labels[0]!;
+  if (labels.length === 2) return `${labels[0]!} or ${labels[1]!}`;
+  return labels.join(', ');
+}
+
+function parseClockLabelToMin(label: string): number | null {
+  const m = label.trim().match(/^(\d{1,2})\s*(am|pm)$/i);
+  if (!m) return null;
+  let h = Number(m[1]) % 12;
+  if (m[2]!.toLowerCase() === 'pm') h += 12;
+  return h * 60;
+}
+
+function parseHHMMToMin(hhmm: string): number {
+  const [hh, mm] = hhmm.split(':').map(Number);
+  return (Number.isFinite(hh) ? hh! : 0) * 60 + (Number.isFinite(mm) ? mm! : 0);
+}
+
+function circularMinDiff(aMin: number, bMin: number): number {
+  const d = Math.abs((aMin - bMin + 1440) % 1440);
+  return Math.min(d, 1440 - d);
+}
+
+function doTimesMatchUncertainSeries(
+  times: readonly string[],
+  series: ReadonlyArray<{ t: string; wM2: number; lit: boolean | null }>,
+): boolean {
+  if (times.length === 0) return false;
+  const nullPts = series.filter((pt) => pt.lit === null);
+  if (nullPts.length === 0) return false;
+  return times.every((label) => {
+    const min = parseClockLabelToMin(label);
+    if (min === null) return false;
+    return nullPts.some((pt) => circularMinDiff(parseHHMMToMin(pt.t), min) <= 30);
+  });
+}
 
 function getCategoryBadge(category: SeasonViewModel['overallCategory']) {
   switch (category) {
@@ -72,18 +156,77 @@ function formatDayHeadline(viewModel: SeasonViewModel): string {
   return `${maxH.toFixed(1)} h direct sun`;
 }
 
+function formatTimeListSimple(times: readonly string[]): string {
+  if (times.length === 0) return 'midday';
+  if (times.length === 1) return times[0]!;
+  if (times.length === 2) return `${times[0]!} or ${times[1]!}`;
+  return `${times.slice(0, -1).join(', ')}, or ${times[times.length - 1]!}`;
+}
+
 function formatDayIntervalsPlain(
   viewModel: SeasonViewModel,
   tzLabel: string,
 ): string {
-  const { day, dayRangeWidthH, isDayTooUncertain, missingPhotoTimes } = viewModel;
+  const {
+    day,
+    dayRangeWidthH,
+    isDayTooUncertain,
+    missingPhotoTimes,
+    daySeasonalAdvice,
+    hasLeafOffVegetationRange,
+  } = viewModel;
   const [, maxH] = day.directSunH;
 
   if (maxH <= 0.01) {
-    return 'No direct sun reaches the spot on this date.';
+    return hasLeafOffVegetationRange
+      ? 'Filtered sun through bare branches (no unobstructed direct sun on this date).'
+      : 'No direct sun reaches the spot on this date.';
   }
   if (isDayTooUncertain) {
-    return `Add a photo taken ${formatMissingTimesPlain(missingPhotoTimes)}.`;
+    const clusters = daySeasonalAdvice.clusters ?? [];
+    if (!daySeasonalAdvice.canMeasureToday) {
+      if (clusters.length > 0) {
+        const matchingClusters = clusters.filter(
+          (c) =>
+            c.months.length > 0 &&
+            c.firstMeasurableMonthName &&
+            doTimesMatchUncertainSeries(c.times, day.series),
+        );
+        if (matchingClusters.length > 0) {
+          const clauses = matchingClusters.slice(0, 2).map((c) => {
+            const monthsStr = formatMonthsRangePlain(c.months, c.firstMeasurableMonth);
+            const timesStr = formatTimeListSimple(c.times);
+            return `around ${monthsStr}, about ${timesStr} (can be measured from ${c.firstMeasurableMonthName})`;
+          });
+          return clauses.length === 1
+            ? `Add a photo taken from your album ${clauses[0]!}.`
+            : `Add a photo taken from your album ${clauses[0]!}, or one taken ${clauses[1]!}.`;
+        }
+      }
+      return `Add a photo taken from your album ${formatMissingTimesPlain(missingPhotoTimes)}.`;
+    }
+
+    if (doTimesMatchUncertainSeries(daySeasonalAdvice.todayTimes, day.series)) {
+      const todayPart = `Add a photo taken ${formatMissingTimesPlain(daySeasonalAdvice.todayTimes)} today.`;
+      if (daySeasonalAdvice.hasUnreachableTodayGaps && clusters.length > 0) {
+        const parts = clusters
+          .filter((c) => c.months.length > 0 && c.firstMeasurableMonthName)
+          .slice(0, 2)
+          .map((c) => {
+            const monthsStr = formatMonthsRangePlain(c.months, c.firstMeasurableMonth);
+            if (doTimesMatchUncertainSeries(c.times, day.series)) {
+              return `${monthsStr}, about ${formatTimeListSimple(c.times)}, measurable from ${c.firstMeasurableMonthName}`;
+            }
+            return `${monthsStr}, measurable from ${c.firstMeasurableMonthName}`;
+          });
+        if (parts.length > 0) {
+          return `${todayPart} Other seasonal directions can be added from your album (${parts.join('; or ')}).`;
+        }
+      }
+      return todayPart;
+    }
+
+    return `Add a photo taken ${formatMissingTimesPlain(missingPhotoTimes)} from your album (some directions can also be checked today).`;
   }
   if (dayRangeWidthH > 0.01) {
     if (day.intervals.length === 0) {
@@ -100,10 +243,14 @@ function formatDayIntervalsPlain(
   // Fully narrowed (dayRangeWidthH <= 0.01)
   if (day.intervals.length === 1) {
     const only = day.intervals[0]!;
-    return `Sun arrives ${only.start} · leaves ${only.end} (${tzLabel})`;
+    return hasLeafOffVegetationRange
+      ? `Sun arrives ${only.start} · leaves ${only.end} (${tzLabel}), with filtered bare-branch light outside those hours`
+      : `Sun arrives ${only.start} · leaves ${only.end} (${tzLabel})`;
   }
   const joined = day.intervals.map((i) => `${i.start}–${i.end}`).join(', ');
-  return `Direct sun windows: ${joined} (${tzLabel})`;
+  return hasLeafOffVegetationRange
+    ? `Direct sun windows: ${joined} (${tzLabel}), with filtered bare-branch light outside those hours`
+    : `Direct sun windows: ${joined} (${tzLabel})`;
 }
 
 function formatRangeDecimal(lo: number, hi: number, decimals = 1): string {
@@ -137,6 +284,11 @@ export function SunResultCard({
   onAddMorePhotos,
   onAdjustSpotTap,
   onStartOver,
+  lidarPriorLabel,
+  lidarPriorError,
+  onSelectLidarPriorFile,
+  onClearLidarPrior,
+  workerBusy,
 }: SunResultCardProps) {
   const [consentChecked, setConsentChecked] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -158,7 +310,22 @@ export function SunResultCard({
   const badge = getCategoryBadge(viewModel.overallCategory);
   const tzLabel = getTimezoneShortLabel(selectedDate, viewModel.spot.tz);
   const { season, day, dayMin, dayMax, coverage } = viewModel;
-  const isDayExact = viewModel.dayRangeWidthH <= 0.01;
+  const showSingleValueTiles =
+    viewModel.dayRangeWidthH <= 0.01 && !viewModel.hasLeafOffVegetationRange;
+  const showEffectiveSvf =
+    viewModel.hasLeafOffVegetationRange ||
+    Math.abs(viewModel.effectiveSvfValue - viewModel.svfValue) > 0.001;
+
+  const provenance = viewModel.provenance;
+  const seasonalAdviceText =
+    coverage.seasonalAdvice.adviceText ||
+    `Add a photo taken ${
+      viewModel.seasonMissingPhotoTimes.length > 0
+        ? formatMissingTimesPlain(viewModel.seasonMissingPhotoTimes)
+        : coverage.suggestedWindowsPlain.length > 0
+          ? `in ${coverage.suggestedWindowsPlain.join(' or ')}`
+          : 'at another time of day'
+    }.`;
 
   return (
     <section className="analysis-card" aria-label="Sun results">
@@ -166,6 +333,11 @@ export function SunResultCard({
         <span className="analysis-step-pill analysis-step-pill-done">1. Photos ✓</span>
         <span className="analysis-step-pill analysis-step-pill-done">2. Spot ✓</span>
         <span className="analysis-step-pill analysis-step-pill-active">3. Sun answer</span>
+        {workerBusy && (
+          <span role="status" style={{ fontSize: '0.85rem', fontWeight: 600 }}>
+            Updating…
+          </span>
+        )}
       </div>
 
       {/* Above-the-fold season answer */}
@@ -205,7 +377,7 @@ export function SunResultCard({
             <span className="analysis-metric-label">Photo coverage</span>
             <span className="analysis-metric-value" style={{ fontSize: '0.98rem' }}>
               {coverage.hasEnoughPhotos
-                ? '✓ Enough photos on sun path'
+                ? '✓ Enough directions narrowed'
                 : `${coverage.narrowedBinsCount}/${coverage.crossedBinsCount} sun directions narrowed`}
             </span>
           </div>
@@ -217,13 +389,7 @@ export function SunResultCard({
             style={{ marginTop: '0.6rem', background: '#fff8f3' }}
           >
             <p style={{ margin: '0 0 0.5rem', fontWeight: 600 }}>
-              📷 Want a tighter answer? Add a photo taken{' '}
-              {viewModel.seasonMissingPhotoTimes.length > 0
-                ? formatMissingTimesPlain(viewModel.seasonMissingPhotoTimes)
-                : coverage.suggestedWindowsPlain.length > 0
-                  ? `in ${coverage.suggestedWindowsPlain.join(' or ')}`
-                  : 'at another time of day'}
-              .
+              📷 Want a tighter answer? {seasonalAdviceText}
             </p>
             <button
               type="button"
@@ -260,7 +426,10 @@ export function SunResultCard({
               {qd.label}
             </button>
           ))}
-          <label className="analysis-field" style={{ flexDirection: 'row', alignItems: 'center', gap: '0.4rem' }}>
+          <label
+            className="analysis-field"
+            style={{ flexDirection: 'row', alignItems: 'center', gap: '0.4rem' }}
+          >
             <span className="intake-visually-hidden">Custom date</span>
             <input
               type="date"
@@ -289,7 +458,7 @@ export function SunResultCard({
           >
             Daily energy and peak light will appear once more photos narrow today&apos;s sun range to 2 hours or less.
           </p>
-        ) : isDayExact ? (
+        ) : showSingleValueTiles ? (
           <div className="analysis-metric-grid">
             <div className="analysis-metric-tile">
               <span className="analysis-metric-label">Clear day (max possible)</span>
@@ -298,8 +467,8 @@ export function SunResultCard({
               </span>
               <span style={{ fontSize: '0.85rem' }}>
                 Peak {Math.round(dayMax.peakWM2)} W/m²
-                {dayMax.peakWM2 > 0 ? ` at ${dayMax.peakAt}` : ''} · DLI ≈{' '}
-                {Math.round(dayMax.dliMol ?? 0)} mol/m²/day
+                {dayMax.peakWM2 > 0 ? ` at ${dayMax.peakAt}` : ''} · Clear-day plant light ≈{' '}
+                {Math.round(dayMax.dliMol ?? 0)} mol/m²/day (DLI)
               </span>
             </div>
             <div className="analysis-metric-tile">
@@ -310,8 +479,8 @@ export function SunResultCard({
                 {viewModel.dayMaxTypicalEnergyKWhM2.toFixed(1)} kWh/m²
               </span>
               <span style={{ fontSize: '0.85rem' }}>
-                Accounts for typical regional cloudiness · DLI ≈{' '}
-                {Math.round(viewModel.dayMaxTypicalDliMol)} mol/m²/day
+                Accounts for typical regional cloudiness · Plant light ≈{' '}
+                {Math.round(viewModel.dayMaxTypicalDliMol)} mol/m²/day (DLI)
               </span>
             </div>
           </div>
@@ -323,9 +492,14 @@ export function SunResultCard({
                 {formatRangeDecimal(dayMin.energyKWhM2.clear, dayMax.energyKWhM2.clear)} kWh/m²
               </span>
               <span style={{ fontSize: '0.85rem' }}>
-                Peak {formatRangeInt(dayMin.peakWM2, dayMax.peakWM2)} W/m² · DLI ≈{' '}
-                {formatRangeInt(dayMin.dliMol ?? 0, dayMax.dliMol ?? 0)} mol/m²/day
+                Peak {formatRangeInt(dayMin.peakWM2, dayMax.peakWM2)} W/m² · Clear-day plant light ≈{' '}
+                {formatRangeInt(dayMin.dliMol ?? 0, dayMax.dliMol ?? 0)} mol/m²/day (DLI)
               </span>
+              {viewModel.hasLeafOffVegetationRange && (
+                <span style={{ display: 'block', fontSize: '0.8rem', marginTop: '0.2rem', fontWeight: 600 }}>
+                  Bare-branch range: evergreen to deciduous
+                </span>
+              )}
             </div>
             <div className="analysis-metric-tile">
               <span className="analysis-metric-label">
@@ -339,18 +513,29 @@ export function SunResultCard({
                 kWh/m²
               </span>
               <span style={{ fontSize: '0.85rem' }}>
-                Accounts for typical regional cloudiness · DLI ≈{' '}
+                Accounts for typical regional cloudiness · Plant light ≈{' '}
                 {formatRangeInt(
                   viewModel.dayMinTypicalDliMol,
                   viewModel.dayMaxTypicalDliMol,
                 )}{' '}
-                mol/m²/day
+                mol/m²/day (DLI)
               </span>
+              {viewModel.hasLeafOffVegetationRange && (
+                <span style={{ display: 'block', fontSize: '0.8rem', marginTop: '0.2rem', fontWeight: 600 }}>
+                  Includes bare-branch tree light
+                </span>
+              )}
             </div>
           </div>
         )}
 
-        <SunIrradianceChart day={day} dayMax={dayMax} tzLabel={tzLabel} />
+        <SunIrradianceChart
+          day={day}
+          dayMin={dayMin}
+          dayMax={dayMax}
+          daySeriesFiltered={viewModel.daySeriesFiltered}
+          tzLabel={tzLabel}
+        />
       </div>
 
       {/* Main action row */}
@@ -381,25 +566,40 @@ export function SunResultCard({
       {/* Technical Details & Overrides (tucked away off the main path) */}
       <details className="analysis-details">
         <summary className="analysis-summary">
-          Details (tree leaves, sky view, photo log &amp; AI check)
+          Details (tree leaves, sky view, data sources, photo log &amp; AI check)
         </summary>
 
         <div className="analysis-details-section">
           <strong>Sky view &amp; spot setup</strong>
           <p style={{ margin: '0.35rem 0' }}>
             How much sky this spot can see: <strong>{viewModel.skyVisiblePct}%</strong>{' '}
-            (SVF {viewModel.svfValue.toFixed(3)})
+            (opaque SVF {viewModel.svfValue.toFixed(3)}
+            {showEffectiveSvf
+              ? `; leaf-off effective SVF ${viewModel.effectiveSvfValue.toFixed(3)}, ${viewModel.effectiveSkyVisiblePct}% with bare branches`
+              : ''}
+            )
           </p>
-          <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.9rem' }}>
+          <p style={{ margin: '0.25rem 0 0.4rem', fontSize: '0.9rem' }}>
             Location: {viewModel.spot.lat.toFixed(4)}°, {viewModel.spot.lon.toFixed(4)}° ·
             Time zone: {viewModel.spot.tz}
+            {viewModel.spot.elevM !== undefined
+              ? ` · Elevation ${viewModel.spot.elevM.toFixed(1)} m`
+              : ''}
+            {viewModel.spot.slopeDeg !== undefined &&
+            viewModel.spot.aspectDeg !== undefined &&
+            Number.isFinite(viewModel.spot.aspectDeg)
+              ? ` · Ground tilt ${viewModel.spot.slopeDeg.toFixed(1)}° facing ${viewModel.spot.aspectDeg.toFixed(0)}°`
+              : ''}
+          </p>
+          <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.88rem' }}>
+            Plant light (DLI — Daily Light Integral): total usable light a plant gets in a day, in mol/m²/day (shade plants ~4–8, leafy greens ~10–14, fruiting crops like tomatoes ~18+).
           </p>
           {viewModel.isDayTooUncertain && (
             <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.88rem' }}>
-              Extreme mask bounds for {selectedDate} (all unknown shaded vs. all unknown lit):
-              Clear {dayMin.energyKWhM2.clear.toFixed(1)}–{dayMax.energyKWhM2.clear.toFixed(1)} kWh/m² ·
-              Peak {Math.round(dayMin.peakWM2)}–{Math.round(dayMax.peakWM2)} W/m² ·
-              DLI {Math.round(dayMin.dliMol ?? 0)}–{Math.round(dayMax.dliMol ?? 0)} mol/m²/day.
+              Extreme mask bounds for {selectedDate} (all unknown shaded vs. all unknown lit):{' '}
+              Clear {dayMin.energyKWhM2.clear.toFixed(1)}–{dayMax.energyKWhM2.clear.toFixed(1)} kWh/m² ·{' '}
+              Peak {Math.round(dayMin.peakWM2)}–{Math.round(dayMax.peakWM2)} W/m² ·{' '}
+              Clear-day plant light {Math.round(dayMin.dliMol ?? 0)}–{Math.round(dayMax.dliMol ?? 0)} mol/m²/day (DLI).
             </p>
           )}
 
@@ -416,6 +616,69 @@ export function SunResultCard({
                 <option value="1.5">1.5 m (tall tomatoes / trellis)</option>
               </select>
             </label>
+          </div>
+        </div>
+
+        <div className="analysis-details-section">
+          <strong>Data sources</strong>
+          {provenance ? (
+            <div style={{ marginTop: '0.35rem', fontSize: '0.9rem' }}>
+              <p style={{ margin: '0 0 0.35rem' }}>{provenance.summary}</p>
+              <p style={{ margin: 0 }}>
+                Lidar only: {provenance.lidarOnlyBins} · Confirmed by photo + lidar:{' '}
+                {provenance.photoAndLidarBins} · Updated by photo override:{' '}
+                {provenance.photoOverrideBins} · Photos only: {provenance.photoOnlyBins}
+                {provenance.datasetLabel ? ` · Dataset: ${provenance.datasetLabel}` : ''}
+              </p>
+            </div>
+          ) : (
+            <p style={{ margin: '0.35rem 0 0', fontSize: '0.9rem' }}>
+              Based on your photo observations ({analyzedPhotos.length} photo
+              {analyzedPhotos.length === 1 ? '' : 's'}).
+            </p>
+          )}
+
+          <div style={{ marginTop: '0.65rem' }}>
+            <label className="analysis-field">
+              <span>Load precomputed lidar prior (.json)</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="analysis-input"
+                disabled={!onSelectLidarPriorFile}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file && onSelectLidarPriorFile) {
+                    onSelectLidarPriorFile(file);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+            <p style={{ margin: '0.3rem 0 0', fontSize: '0.84rem' }}>
+              Optional: load a precomputed snapped-spot lidar prior JSON (never auto-fetched from raw phone GPS).
+            </p>
+            {lidarPriorLabel && (
+              <div className="analysis-actions" style={{ marginTop: '0.45rem', alignItems: 'center' }}>
+                <span className="analysis-badge analysis-badge-accent">
+                  Loaded: {lidarPriorLabel}
+                </span>
+                {onClearLidarPrior && (
+                  <button
+                    type="button"
+                    className="analysis-btn analysis-btn-secondary"
+                    onClick={onClearLidarPrior}
+                  >
+                    Clear lidar prior
+                  </button>
+                )}
+              </div>
+            )}
+            {lidarPriorError && (
+              <p style={{ margin: '0.45rem 0 0', fontWeight: 600 }} role="status">
+                ⚠ {lidarPriorError}
+              </p>
+            )}
           </div>
         </div>
 

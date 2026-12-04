@@ -1,9 +1,53 @@
-import { HORIZON_MASK_BINS, type HorizonMask } from '../../contracts/types';
+import {
+  HORIZON_MASK_BINS,
+  type HorizonMask,
+  type OccluderKind,
+} from '../../contracts/types';
 
 const DEG2RAD = Math.PI / 180;
 
+export const DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE = 0.40;
+export const DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE = 0.50;
+
+export type EffectiveSvfOptions = {
+  leafOffDiffuseTransmittance?: number;
+};
+
 /**
- * Validates that a `HorizonMask` has 360 valid `[lo, hi]` elevation bins in degrees.
+ * Resolves and validates a unit-interval parameter (`[0, 1]`), falling back to `defaultValue`
+ * when `value === undefined`.
+ */
+export function resolveUnitFraction(
+  name: string,
+  value: number | undefined,
+  defaultValue: number,
+): number {
+  const resolved = value === undefined ? defaultValue : value;
+  if (
+    typeof resolved !== 'number' ||
+    !Number.isFinite(resolved) ||
+    resolved < 0 ||
+    resolved > 1
+  ) {
+    throw new Error(
+      `Invalid ${name}=${String(resolved)}; expected finite number in [0, 1].`,
+    );
+  }
+  return resolved;
+}
+
+function isValidOccluderKind(value: unknown): value is OccluderKind {
+  return (
+    value === 'terrain' ||
+    value === 'vegetation' ||
+    value === 'structure' ||
+    value === 'unknown'
+  );
+}
+
+/**
+ * Validates that a `HorizonMask` has 360 valid `[lo, hi]` elevation bins in degrees,
+ * plus optional 360-element `occluder` and `terrainElDeg` arrays when present.
  */
 export function validateHorizonMask(mask: HorizonMask): void {
   if (mask.binDeg !== 1) {
@@ -31,6 +75,55 @@ export function validateHorizonMask(mask: HorizonMask): void {
       );
     }
   }
+
+  if (mask.occluder !== undefined) {
+    if (!Array.isArray(mask.occluder) || mask.occluder.length !== HORIZON_MASK_BINS) {
+      throw new Error(
+        `HorizonMask.occluder must have ${HORIZON_MASK_BINS} bins; got ${Array.isArray(mask.occluder) ? mask.occluder.length : typeof mask.occluder}.`,
+      );
+    }
+    for (let i = 0; i < HORIZON_MASK_BINS; i++) {
+      const occluder = mask.occluder[i];
+      if (!isValidOccluderKind(occluder)) {
+        throw new Error(
+          `Invalid HorizonMask.occluder[${i}]=${String(occluder)}; expected 'terrain' | 'vegetation' | 'structure' | 'unknown'.`,
+        );
+      }
+    }
+  }
+
+  if (mask.terrainElDeg !== undefined) {
+    if (!Array.isArray(mask.terrainElDeg) || mask.terrainElDeg.length !== HORIZON_MASK_BINS) {
+      throw new Error(
+        `HorizonMask.terrainElDeg must have ${HORIZON_MASK_BINS} bins; got ${Array.isArray(mask.terrainElDeg) ? mask.terrainElDeg.length : typeof mask.terrainElDeg}.`,
+      );
+    }
+    for (let i = 0; i < HORIZON_MASK_BINS; i++) {
+      const terrainEl = mask.terrainElDeg[i];
+      if (
+        typeof terrainEl !== 'number' ||
+        !Number.isFinite(terrainEl) ||
+        terrainEl < -90 ||
+        terrainEl > 90
+      ) {
+        throw new Error(
+          `Invalid HorizonMask.terrainElDeg[${i}]=${String(terrainEl)}; expected finite number in [-90, 90].`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Returns `true` if `mask.occluder` is present and marks at least one azimuth bin as `'vegetation'`.
+ */
+export function hasVegetationOccluder(mask: HorizonMask): boolean {
+  const occluder = mask.occluder;
+  if (!occluder) return false;
+  for (let i = 0; i < occluder.length; i++) {
+    if (occluder[i] === 'vegetation') return true;
+  }
+  return false;
 }
 
 /**
@@ -63,6 +156,18 @@ export function classifyLit(
   return null;
 }
 
+function computeOpaqueSvf(mask: HorizonMask): number {
+  let sum = 0;
+  for (let i = 0; i < HORIZON_MASK_BINS; i++) {
+    const lo = mask.lo[i]!;
+    const hi = mask.hi[i]!;
+    const midDeg = Math.max(0, 0.5 * (lo + hi));
+    const c = Math.cos(midDeg * DEG2RAD);
+    sum += c * c;
+  }
+  return sum / HORIZON_MASK_BINS;
+}
+
 /**
  * Isotropic sky-view factor: `(1 / 360) * Σ cos²(maskDeg)` over bins 0..359.
  *
@@ -72,13 +177,48 @@ export function classifyLit(
  */
 export function svf(mask: HorizonMask): number {
   validateHorizonMask(mask);
+  return computeOpaqueSvf(mask);
+}
+
+/**
+ * Effective isotropic sky-view factor accounting for partial diffuse sky transmission
+ * through deciduous `'vegetation'` canopies above `terrainElDeg` when `mask.leaf === 'off'`.
+ *
+ * Non-vegetation occluders (`'terrain'`, `'structure'`, `'unknown'`) remain strictly opaque.
+ * Identical to `svf(mask)` whenever `mask.leaf !== 'off'` or `mask.occluder` is absent.
+ */
+export function effectiveSvf(
+  mask: HorizonMask,
+  options?: EffectiveSvfOptions,
+): number {
+  validateHorizonMask(mask);
+  const tauDiffuse = resolveUnitFraction(
+    'leafOffDiffuseTransmittance',
+    options?.leafOffDiffuseTransmittance,
+    DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+  );
+
+  const occluder = mask.occluder;
+  if (mask.leaf !== 'off' || !occluder || tauDiffuse === 0) {
+    return computeOpaqueSvf(mask);
+  }
+
+  const terrainElArr = mask.terrainElDeg;
   let sum = 0;
   for (let i = 0; i < HORIZON_MASK_BINS; i++) {
     const lo = mask.lo[i]!;
     const hi = mask.hi[i]!;
-    const midDeg = Math.max(0, 0.5 * (lo + hi));
-    const c = Math.cos(midDeg * DEG2RAD);
-    sum += c * c;
+    const midMask = Math.max(0, 0.5 * (lo + hi));
+    const cosMask = Math.cos(midMask * DEG2RAD);
+    const cosMask2 = cosMask * cosMask;
+    if (occluder[i] === 'vegetation') {
+      const terrainEl = Math.max(0, Math.min(midMask, terrainElArr?.[i] ?? 0));
+      const cosTerrain = Math.cos(terrainEl * DEG2RAD);
+      const cosTerrain2 = cosTerrain * cosTerrain;
+      sum += cosMask2 + tauDiffuse * (cosTerrain2 - cosMask2);
+    } else {
+      sum += cosMask2;
+    }
   }
   return sum / HORIZON_MASK_BINS;
 }

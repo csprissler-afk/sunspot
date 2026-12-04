@@ -9,10 +9,15 @@ Read `SPEC.md` before doing anything. `/contracts` is the interface between agen
 | **lead** (you talk to this one) | `.agents/agents/lead.md` | pro | `/contracts`, `/docs`, merges | Plans, delegates, integrates, enforces gates |
 | solar-engine | `.agents/agents/solar-engine.md` | pro | `/src/engine` | Sun position, irradiance, mask → DayResult |
 | photo-intake | `.agents/agents/photo-intake.md` | flash | `/src/intake` | Camera, picker, EXIF, timezones, grouping |
-| shadow-analyst | `.agents/agents/shadow-analyst.md` | pro | `/src/analysis` | Photos → Observations (Tier A, then B) |
+| shadow-analyst | `.agents/agents/shadow-analyst.md` | inherit¹ | `/src/analysis` | Photos → Observations (Tier A, then B) |
 | geodata | `.agents/agents/geodata.md` | pro | `/src/geodata`, `/tools/geo` | Lidar/DSM → mask prior; coverage checks |
-| ux-reviewer | `.agents/agents/ux-reviewer.md` | flash | `/docs/ux-reviews` (read-only elsewhere) | Clicks through the app at each gate and files findings |
-| verifier | `.agents/agents/verifier.md` | pro | `/tests/independent` (read-only elsewhere) | Independently checks math and claims; never the builder's own tests |
+| ux-reviewer | `.agents/agents/ux-reviewer.md` | inherit¹ | `/docs/ux-reviews` (read-only elsewhere) | Clicks through the app at each gate and files findings |
+| verifier | `.agents/agents/verifier.md` | inherit¹ | `/tests/independent` (read-only elsewhere) | Independently checks math and claims; never the builder's own tests |
+
+¹ Repinned from `pro`/`flash` to `inherit` on 2026-11-29 (Phase 3B gate): the Gemini individual quota was
+exhausted (429, ~140 h reset), so these agents run on the lead's current model (the `model:` line is removed
+from their `.agents/agents/*.md` frontmatter; `model: inherit` did not take effect). solar-engine, geodata and
+photo-intake stay on Gemini unless needed.
 
 ## How work flows
 

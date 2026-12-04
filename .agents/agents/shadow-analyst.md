@@ -1,7 +1,6 @@
 ---
 name: shadow-analyst
 description: Builds /src/analysis — turns photos plus a tapped spot into Observations. Tier A lit/shaded classification first; Tier B shadow-edge geometry with paper-sheet ground rectification later.
-model: pro
 mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox

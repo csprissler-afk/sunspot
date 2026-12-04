@@ -8,7 +8,16 @@ import {
   createClearSkyDayConstants,
   ineichenFromElevation,
 } from './clearsky';
-import { azToBin, classifyLit, svf, validateHorizonMask } from './mask';
+import {
+  azToBin,
+  classifyLit,
+  DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
+  DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+  effectiveSvf,
+  resolveUnitFraction,
+  svf,
+  validateHorizonMask,
+} from './mask';
 import {
   computeGeocentricEphemeris,
   createSiteTrigCache,
@@ -26,6 +35,14 @@ const KNOT_MIN = 15;
 const NIGHT_SKIP_EL_DEG = -2;
 const DLI_MOL_PER_KWH = 7.2; // 2.0 µmol/s PAR per W/m² * 3.6e6 J/kWh * 1e-6 mol/µmol
 
+export const DEFAULT_GROUND_ALBEDO = 0;
+
+export type EvaluateDayOptions = {
+  leafOffBeamTransmittance?: number;
+  leafOffDiffuseTransmittance?: number;
+  groundAlbedo?: number;
+};
+
 function classifySingleDayHours(hours: number): Exclude<SunCategory, 'uncertain'> {
   if (hours >= 6) return 'full sun';
   if (hours >= 3) return 'part sun';
@@ -38,24 +55,131 @@ export function classifySunRange(directSunH: [number, number]): SunCategory {
   return minCat === maxCat ? minCat : 'uncertain';
 }
 
+/**
+ * Computes direct-beam cosine of incidence angle `max(0, cos(theta_i))` on a tilted
+ * plane with slope `slopeDeg` ∈ [0, 90] and downhill normal azimuth `aspectDeg`
+ * (0 = N, 90 = E, 180 = S, 270 = W). Returns `0` when `sunElDeg <= 0`.
+ */
+export function tiltedBeamCosIncidence(
+  sunElDeg: number,
+  sunAzDeg: number,
+  slopeDeg: number,
+  aspectDeg: number,
+): number {
+  if (!Number.isFinite(slopeDeg) || slopeDeg < 0 || slopeDeg > 90) {
+    throw new Error(
+      `Invalid slopeDeg=${String(slopeDeg)}; expected finite number in [0, 90].`,
+    );
+  }
+  if (!Number.isFinite(aspectDeg)) {
+    throw new Error(
+      `Invalid aspectDeg=${String(aspectDeg)}; expected finite number.`,
+    );
+  }
+  if (!Number.isFinite(sunElDeg) || !Number.isFinite(sunAzDeg)) {
+    throw new Error('Invalid sunElDeg or sunAzDeg; expected finite numbers.');
+  }
+  if (sunElDeg <= 0) {
+    return 0;
+  }
+  const el = sunElDeg * DEG2RAD;
+  if (slopeDeg === 0) {
+    return Math.max(0, Math.sin(el));
+  }
+  const beta = slopeDeg * DEG2RAD;
+  const az = sunAzDeg * DEG2RAD;
+  const aspect = aspectDeg * DEG2RAD;
+  const cosThetaI =
+    Math.sin(el) * Math.cos(beta) +
+    Math.cos(el) * Math.sin(beta) * Math.cos(az - aspect);
+  return Math.max(0, cosThetaI);
+}
+
+function resolveSiteTilt(spot: Spot): {
+  effectiveSlopeDeg: number;
+  effectiveAspectDeg: number;
+} {
+  const rawSlope = spot.slopeDeg;
+  const rawAspect = spot.aspectDeg;
+  const hasFiniteAspect = typeof rawAspect === 'number' && Number.isFinite(rawAspect);
+  if (!hasFiniteAspect || rawSlope === undefined) {
+    // Missing/non-finite aspectDeg MUST treat the spot as flat (never default to 0° north-facing).
+    return { effectiveSlopeDeg: 0, effectiveAspectDeg: 0 };
+  }
+  if (
+    typeof rawSlope !== 'number' ||
+    !Number.isFinite(rawSlope) ||
+    rawSlope < 0 ||
+    rawSlope > 90
+  ) {
+    throw new Error(
+      `Invalid spot.slopeDeg=${String(rawSlope)}; expected finite number in [0, 90].`,
+    );
+  }
+  return {
+    effectiveSlopeDeg: rawSlope,
+    effectiveAspectDeg: rawAspect,
+  };
+}
+
 export type PreparedSiteMask = {
   spot: Spot;
   elevM: number;
   mask: HorizonMask;
   siteCache: SiteTrigCache;
   siteSvf: number;
+  effectiveSiteSvf: number;
+  effectiveSlopeDeg: number;
+  effectiveAspectDeg: number;
+  skyDiffuseTiltFactor: number;
+  groundReflectedTiltFactor: number;
+  leafOffBeamTransmittance: number;
+  leafOffDiffuseTransmittance: number;
+  groundAlbedo: number;
 };
 
-export function prepareSiteMask(spot: Spot, mask: HorizonMask): PreparedSiteMask {
+export function prepareSiteMask(
+  spot: Spot,
+  mask: HorizonMask,
+  options?: EvaluateDayOptions,
+): PreparedSiteMask {
   const elevM = spot.elevM ?? 0;
   validateSiteCoords(spot.lat, spot.lon, elevM);
   validateHorizonMask(mask);
+
+  const leafOffBeamTransmittance = resolveUnitFraction(
+    'leafOffBeamTransmittance',
+    options?.leafOffBeamTransmittance,
+    DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
+  );
+  const leafOffDiffuseTransmittance = resolveUnitFraction(
+    'leafOffDiffuseTransmittance',
+    options?.leafOffDiffuseTransmittance,
+    DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+  );
+  const groundAlbedo = resolveUnitFraction(
+    'groundAlbedo',
+    options?.groundAlbedo,
+    DEFAULT_GROUND_ALBEDO,
+  );
+
+  const { effectiveSlopeDeg, effectiveAspectDeg } = resolveSiteTilt(spot);
+  const cosBeta = effectiveSlopeDeg > 0 ? Math.cos(effectiveSlopeDeg * DEG2RAD) : 1;
+
   return {
     spot,
     elevM,
     mask,
     siteCache: createSiteTrigCache(spot.lat, elevM),
     siteSvf: svf(mask),
+    effectiveSiteSvf: effectiveSvf(mask, { leafOffDiffuseTransmittance }),
+    effectiveSlopeDeg,
+    effectiveAspectDeg,
+    skyDiffuseTiltFactor: 0.5 * (1 + cosBeta),
+    groundReflectedTiltFactor: 0.5 * (1 - cosBeta),
+    leafOffBeamTransmittance,
+    leafOffDiffuseTransmittance,
+    groundAlbedo,
   };
 }
 
@@ -68,7 +192,19 @@ export function evaluateDayPrepared(
   prepared: PreparedSiteMask,
   directSunOnly = false,
 ): DayResult {
-  const { spot, elevM, mask, siteCache, siteSvf } = prepared;
+  const {
+    spot,
+    elevM,
+    mask,
+    siteCache,
+    effectiveSiteSvf,
+    effectiveSlopeDeg,
+    effectiveAspectDeg,
+    skyDiffuseTiltFactor,
+    groundReflectedTiltFactor,
+    leafOffBeamTransmittance,
+    groundAlbedo,
+  } = prepared;
   const schedule = buildLocalDaySchedule(date, spot.tz);
   const { startMs, minuteCount } = schedule;
 
@@ -171,16 +307,40 @@ export function evaluateDayPrepared(
       let wM2 = 0;
       if (!directSunOnly && dayConstants !== null && elDegApparent > 0) {
         const irr = ineichenFromElevation(elDegApparent, dayConstants);
-        const litFactor =
-          lit === true
-            ? 1
-            : lit === false
-              ? 0
-              : elDegApparent > 0.5 * (loDeg + hiDeg)
-                ? 1
-                : 0;
+        const unobstructed =
+          lit === true || (lit === null && elDegApparent > 0.5 * (loDeg + hiDeg));
+        let beamTrans: number;
+        if (unobstructed) {
+          beamTrans = 1;
+        } else if (
+          mask.leaf === 'off' &&
+          mask.occluder?.[bin] === 'vegetation' &&
+          elDegApparent > Math.max(0, mask.terrainElDeg?.[bin] ?? 0)
+        ) {
+          beamTrans = leafOffBeamTransmittance;
+        } else {
+          beamTrans = 0;
+        }
+
         const cosZ = Math.cos((90 - elDegApparent) * DEG2RAD);
-        wM2 = litFactor * irr.dni * cosZ + irr.dhi * siteSvf;
+        if (effectiveSlopeDeg === 0) {
+          wM2 = beamTrans * irr.dni * cosZ + irr.dhi * effectiveSiteSvf;
+        } else {
+          const cosThetaI = tiltedBeamCosIncidence(
+            elDegApparent,
+            azDeg,
+            effectiveSlopeDeg,
+            effectiveAspectDeg,
+          );
+          const skyDiffuse = irr.dhi * effectiveSiteSvf * skyDiffuseTiltFactor;
+          const groundReflected =
+            groundAlbedo > 0
+              ? groundAlbedo *
+                (beamTrans * irr.dni * cosZ + irr.dhi * effectiveSiteSvf) *
+                groundReflectedTiltFactor
+              : 0;
+          wM2 = beamTrans * irr.dni * cosThetaI + skyDiffuse + groundReflected;
+        }
         sumWM2 += wM2;
         if (wM2 > peakWM2) {
           peakWM2 = wM2;
@@ -226,7 +386,12 @@ export function evaluateDayPrepared(
  * series across a full local calendar day (`YYYY-MM-DD` in `spot.tz`) at 1-minute
  * internal resolution.
  */
-export function evaluateDay(date: string, spot: Spot, mask: HorizonMask): DayResult {
-  const prepared = prepareSiteMask(spot, mask);
+export function evaluateDay(
+  date: string,
+  spot: Spot,
+  mask: HorizonMask,
+  options?: EvaluateDayOptions,
+): DayResult {
+  const prepared = prepareSiteMask(spot, mask, options);
   return evaluateDayPrepared(date, prepared, false);
 }

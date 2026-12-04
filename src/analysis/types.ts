@@ -98,18 +98,62 @@ export type ExifFreeCropPayload = {
   height: number;
 };
 
+export type BinSource = 'none' | 'lidar' | 'photo' | 'photo+lidar' | 'photo-override';
+
+export type LeafMaskProvenanceCounts = {
+  noneBins: number;
+  lidarOnlyBins: number;
+  photoOnlyBins: number;
+  photoAndLidarBins: number;
+  photoOverrideBins: number;
+};
+
+export type MaskProvenance = {
+  on: BinSource[]; // length 360
+  off: BinSource[]; // length 360
+  onCounts: LeafMaskProvenanceCounts;
+  offCounts: LeafMaskProvenanceCounts;
+  lidarOnlyBins: number;
+  photoOnlyBins: number;
+  photoAndLidarBins: number;
+  photoOverrideBins: number;
+  datasetLabel?: string;
+  summary: string;
+};
+
+export type LidarPriorInput = {
+  leafOnMask?: HorizonMask;
+  leafOffMask?: HorizonMask;
+  combinedMask?: HorizonMask;
+  datasetLabel?: string;
+};
+
+export type ParsedLidarPrior = {
+  spotId?: string;
+  spotLabel?: string;
+  tz?: string;
+  elevM?: number;
+  slopeDeg?: number;
+  aspectDeg?: number;
+  leafOnMask?: HorizonMask;
+  leafOffMask?: HorizonMask;
+  combinedMask?: HorizonMask;
+  datasetLabel: string;
+};
+
 export type MaskConflict = {
   binDeg: number;
-  existingKind: 'lit' | 'shaded';
-  incomingKind: 'lit' | 'shaded';
+  existingKind: 'lit' | 'shaded' | 'lidar';
+  incomingKind: 'lit' | 'shaded' | 'edgeSample' | 'skyScan';
   sunElDeg: number;
-  resolution: 'kept-higher-confidence' | 'widened';
+  resolution: 'kept-higher-confidence' | 'widened' | 'photo-override';
 };
 
 export type ApplyObservationsOptions = {
   minConfidence?: number; // default 0.5
   azSpreadDeg?: number; // default 0 (single 1-deg bin unless specified)
   unknownLeafPolicy?: 'ignore' | 'both' | 'on'; // default 'ignore'
+  lidarPrior?: LidarPriorInput;
 };
 
 export type AppliedMasksResult = {
@@ -120,6 +164,7 @@ export type AppliedMasksResult = {
   ignoredNightCount: number;
   ignoredUnknownLeafCount: number;
   conflicts: MaskConflict[];
+  provenance: MaskProvenance;
 };
 
 export type UnnarrowedBinInfo = {
@@ -127,6 +172,30 @@ export type UnnarrowedBinInfo = {
   loDeg: number;
   hiDeg: number;
   widthDeg: number;
+};
+
+export type SeasonalAdviceCluster = {
+  azRangeDeg: [number, number];
+  bins: number[];
+  months: number[];
+  times: string[];
+  firstMeasurableMonth: number | null;
+  firstMeasurableMonthName: string | null;
+  advertisedPairs: Array<{ month: number; minuteOfDay: number; label: string }>;
+};
+
+export type SeasonalPhotoAdvice = {
+  currentDate: string;
+  hasGaps: boolean;
+  canMeasureToday: boolean;
+  todayTimes: string[];
+  hasUnreachableTodayGaps: boolean;
+  unreachableMonths: number[];
+  unreachableTimes: string[];
+  firstMeasurableMonth: number | null;
+  firstMeasurableMonthName: string | null;
+  clusters: SeasonalAdviceCluster[];
+  adviceText: string;
 };
 
 export type HorizonCoverageReport = {
@@ -139,6 +208,7 @@ export type HorizonCoverageReport = {
   worstWidthDeg: number;
   unnarrowedBins: UnnarrowedBinInfo[];
   suggestedWindowsPlain: string[];
+  seasonalAdvice: SeasonalPhotoAdvice;
 };
 
 export type AnalyzedPhotoInput = {
@@ -148,6 +218,17 @@ export type AnalyzedPhotoInput = {
   classical: ClassificationResult;
   gemini?: ClassificationResult;
   leafOverride?: LeafState;
+};
+
+export type BuildSeasonViewModelOptions = {
+  year?: number;
+  seasonFromDate?: string;
+  seasonToDate?: string;
+  representativeDate?: string;
+  currentDate?: string;
+  forceLeaf?: 'on' | 'off';
+  clearnessRatioOverride?: number;
+  provenance?: MaskProvenance;
 };
 
 /** Growing-season + representative day view model powering the Result Card. */
@@ -174,6 +255,12 @@ export type SeasonViewModel = {
   dayMaxTypicalDliMol: number;
   skyVisiblePct: number;
   svfValue: number;
+  effectiveSvfValue: number;
+  effectiveSkyVisiblePct: number;
+  hasLeafOffVegetationRange: boolean;
+  daySeriesFiltered?: boolean[];
+  daySeasonalAdvice: SeasonalPhotoAdvice;
+  provenance?: MaskProvenance;
   seasonHasUncertainty: boolean;
   dayHasUncertainty: boolean;
   coverage: HorizonCoverageReport;
@@ -181,6 +268,18 @@ export type SeasonViewModel = {
   plantAnswerDetail: string;
   overallCategory: SunCategory;
 };
+
+export type SeasonWorkerRequest = {
+  id: number;
+  spot: Spot;
+  leafOnMask: HorizonMask;
+  leafOffMask: HorizonMask;
+  options?: BuildSeasonViewModelOptions;
+};
+
+export type SeasonWorkerResponse =
+  | { id: number; ok: true; viewModel: SeasonViewModel }
+  | { id: number; ok: false; error: string };
 
 /** Single ground-truth sampled point for shadow benchmark evaluation. */
 export type BenchmarkPointSample = {

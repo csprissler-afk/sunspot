@@ -11,7 +11,7 @@
 import './_register.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Spot } from '../../contracts/types.ts';
+import type { OccluderKind, Spot } from '../../contracts/types.ts';
 import type {
   LocalTerrainTilt,
   LowCanopySnapResult,
@@ -64,6 +64,21 @@ function summarizeCardinals(bins: SurfaceAnalysisResult['bins']): string {
     .join(' | ');
 }
 
+function countOccluders(
+  bins: SurfaceAnalysisResult['bins'],
+): Record<OccluderKind, number> {
+  const counts: Record<OccluderKind, number> = {
+    terrain: 0,
+    vegetation: 0,
+    structure: 0,
+    unknown: 0,
+  };
+  for (const b of bins) {
+    counts[b.occluder] = counts[b.occluder] + 1;
+  }
+  return counts;
+}
+
 export type StoredSpotMaskReport = {
   spotId: string;
   spotLabel: string;
@@ -73,9 +88,12 @@ export type StoredSpotMaskReport = {
   hEyeM: number;
   localTilt: LocalTerrainTilt;
   corridorSnap: Omit<LowCanopySnapResult, 'snappedLat' | 'snappedLon'>;
+  leafOnMask: SurfaceAnalysisResult['leafOnMask'];
+  leafOffMask: SurfaceAnalysisResult['leafOffMask'];
   combinedMask: SurfaceAnalysisResult['combinedMask'];
   terrainMask: SurfaceAnalysisResult['terrainMask'];
   dsmLocalMask: SurfaceAnalysisResult['dsmLocalMask'];
+  occluderCounts: Record<OccluderKind, number>;
   observations: SurfaceAnalysisResult['observations'];
   canopySummary: SurfaceAnalysisResult['canopySummary'];
   assumptions: SurfaceAnalysisResult['assumptions'];
@@ -147,6 +165,8 @@ async function main(): Promise<void> {
     const spotWithElev: Spot = {
       ...spot,
       elevM: Math.round(analysis.spotGroundElevM),
+      slopeDeg: analysis.localTilt.slopeDeg,
+      aspectDeg: analysis.localTilt.aspectDeg,
     };
 
     const forecast = geodata.computeSevenDayForecast(
@@ -184,6 +204,7 @@ async function main(): Promise<void> {
       'utf8',
     );
 
+    const occluderCounts = countOccluders(analysis.bins);
     const stored: StoredSpotMaskReport = {
       spotId: spot.id,
       spotLabel: spot.label,
@@ -193,9 +214,12 @@ async function main(): Promise<void> {
       hEyeM: analysis.hEyeM,
       localTilt: analysis.localTilt,
       corridorSnap,
+      leafOnMask: analysis.leafOnMask,
+      leafOffMask: analysis.leafOffMask,
       combinedMask: analysis.combinedMask,
       terrainMask: analysis.terrainMask,
       dsmLocalMask: analysis.dsmLocalMask,
+      occluderCounts,
       observations: analysis.observations,
       canopySummary: analysis.canopySummary,
       assumptions: analysis.assumptions,
@@ -228,6 +252,7 @@ async function main(): Promise<void> {
       `- **Spot canopy & corridor:** ${corridorSnap.canopyBeforeM.toFixed(2)} m at spot | **<1.5 m cells within 5 m:** ${corridorSnap.lowCellsWithin5m} | **Nearest low corridor:** ${corridorDesc}`,
       `- **100 m Canopy (DSM − DTM):** median ${analysis.canopySummary.medianM.toFixed(1)} m, P90 ${analysis.canopySummary.p90M.toFixed(1)} m, max ${analysis.canopySummary.maxM.toFixed(1)} m, woody (≥1.5 m) ${analysis.canopySummary.woodyFractionPct.toFixed(0)}%`,
       `- **Horizon peaks:** Combined ${combinedPeak.toFixed(1)}° | Terrain-only (DTM 3 m–2 km) ${terrainPeak.toFixed(1)}° | Zone 2 (2 m mosaic DSM) dominant bins: ${farDsmDominantBins}/360`,
+      `- **Occluders (360°):** vegetation ${occluderCounts.vegetation} | structure ${occluderCounts.structure} | terrain ${occluderCounts.terrain} | unknown ${occluderCounts.unknown}`,
       `- **Cardinals (max combined vs terrain):** ${summarizeCardinals(analysis.bins)}`,
       `- **Plots:** \`canopy-map-40m.svg\`, \`${spot.id}.canopy-hist.svg\`, \`${spot.id}.horizon.svg\``,
       '',
@@ -265,6 +290,7 @@ async function main(): Promise<void> {
         hEyeM: s.hEyeM,
         localTilt: s.localTilt,
         corridorSnap: s.corridorSnap,
+        occluderCounts: s.occluderCounts,
         canopySummary: s.canopySummary,
         sevenDayForecast: s.sevenDayForecast,
       })),

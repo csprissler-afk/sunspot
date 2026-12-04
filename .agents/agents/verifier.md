@@ -1,7 +1,6 @@
 ---
 name: verifier
 description: Independent checker. Re-derives results with separate code (e.g. Python pvlib) and compares against the builders' outputs and acceptance criteria. Read-only outside /tests/independent.
-model: pro
 mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox

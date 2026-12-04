@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { execSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -23,6 +23,8 @@ import {
 import {
   analyzeSurface,
   computeLocalTerrainTilt,
+  computeSevenDayForecast,
+  estimateTauBeamFromLightMeter,
   type SurfaceGrid,
 } from '../../src/geodata';
 import {
@@ -1657,6 +1659,345 @@ describe('Independent Verification — Phase 3B', () => {
 
     console.info(
       `[verify 3B.7 filtered+labels+privacy] decVegFilteredBands=${decVegChart.filteredBands.length} peakLow=${decVegChart.filteredLowPeakWM2?.toFixed(1)}(tile=${tilePeakLo}) peakHigh=${decVegChart.filteredHighPeakWM2?.toFixed(1)}(tile=${tilePeakHi}) mixedOverlap=${mixedChart.maxOverlapPx.toFixed(3)}px trackedFiles=${trackedFiles.length}`,
+    );
+  });
+
+  it('3B.8 Chart >= 12 px rendered sizing on 390 px mobile & 12-hour X-axis ticks (no 24h ticks) on Jun 21 and Dec 21', () => {
+    // Check mobile CSS padding budget ensures >= 290 px SVG width inside a 390 px viewport
+    const cssSrc = readFileSync(resolve(process.cwd(), 'src/analysis/analysis.css'), 'utf8');
+    expect(cssSrc).toMatch(/@media\s*\(max-width:\s*480px\)/);
+    expect(cssSrc).toContain('.analysis-card');
+    expect(cssSrc).toContain('.analysis-day-panel');
+    expect(cssSrc).toContain('.analysis-chart-wrap');
+
+    const vegOn = makeTypedHorizonMask(PICTON_SPOT.id, 'on', (az) =>
+      az >= 120 && az <= 240
+        ? { lo: 50, hi: 50, occluder: 'vegetation', terrainElDeg: 8 }
+        : { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 },
+    );
+    const vegOff: HorizonMask = { ...vegOn, leaf: 'off' };
+
+    const checkMetrics: string[] = [];
+    for (const date of ['2026-06-21', '2026-12-21'] as const) {
+      const vm = buildSeasonViewModel(PICTON_SPOT, vegOn, vegOff, {
+        year: 2026,
+        representativeDate: date,
+        currentDate: date,
+      });
+      const card = renderResultCard(vm, date);
+      const chartSvg = card.container.querySelector<SVGSVGElement>('svg[role="img"]');
+      expect(chartSvg, `${date} chart svg must render`).not.toBeNull();
+
+      const viewBoxParts = (chartSvg!.getAttribute('viewBox') ?? '')
+        .trim()
+        .split(/\s+/)
+        .map(Number);
+      expect(viewBoxParts).toHaveLength(4);
+      const viewBoxWidth = viewBoxParts[2]!;
+      expect(viewBoxWidth).toBeLessThanOrEqual(360);
+
+      const textEls = Array.from(chartSvg!.querySelectorAll('text'));
+      expect(textEls.length).toBeGreaterThanOrEqual(5);
+
+      let minFontSize = Number.POSITIVE_INFINITY;
+      let minRenderedPx = Number.POSITIVE_INFINITY;
+      for (const t of textEls) {
+        const fsAttr = Number(t.getAttribute('font-size'));
+        expect(Number.isFinite(fsAttr), `font-size missing on "${t.textContent}"`).toBe(true);
+        expect(fsAttr, `fontSize on "${t.textContent}" must be >= 14`).toBeGreaterThanOrEqual(14);
+        const renderedPx = fsAttr * (290 / viewBoxWidth);
+        expect(
+          renderedPx,
+          `renderedPx on "${t.textContent}" at 290px width must be >= 12.0`,
+        ).toBeGreaterThanOrEqual(12.0);
+        if (fsAttr < minFontSize) minFontSize = fsAttr;
+        if (renderedPx < minRenderedPx) minRenderedPx = renderedPx;
+
+        // Zero 24-hour HH:MM tick labels inside the chart SVG
+        expect(t.textContent ?? '').not.toMatch(/\b\d{2}:\d{2}\b/);
+      }
+
+      // Inspect X-axis tick labels specifically (located below the plot bottom line)
+      const axisRect = chartSvg!.querySelector('rect[data-band-kind]');
+      const plotBottom = axisRect
+        ? Number(axisRect.getAttribute('y')) + Number(axisRect.getAttribute('height'))
+        : 184;
+      const xTickTexts = textEls
+        .filter((t) => {
+          const y = Number(t.getAttribute('y'));
+          const txt = (t.textContent ?? '').trim();
+          return y > plotBottom + 10 && !txt.startsWith('Local time');
+        })
+        .map((t) => (t.textContent ?? '').trim());
+
+      expect(xTickTexts.length).toBeGreaterThanOrEqual(3);
+      for (const tick of xTickTexts) {
+        expect(tick, `X-axis tick "${tick}" must be 12-hour format`).toMatch(
+          /^\d{1,2}\s*(am|pm)$/i,
+        );
+      }
+
+      checkMetrics.push(
+        `${date}:vbW=${viewBoxWidth},minFs=${minFontSize},minPx=${minRenderedPx.toFixed(2)},ticks=[${xTickTexts.join(',')}]`,
+      );
+      card.unmount();
+    }
+
+    console.info(`[verify 3B.8 mobile chart sizing] ${checkMetrics.join(' | ')}`);
+  });
+
+  it('3B.9 "estimated" wording in SunResultCard Details & docs/assumptions.md completeness', () => {
+    const vegOn = makeTypedHorizonMask(PICTON_SPOT.id, 'on', (az) =>
+      az >= 120 && az <= 240
+        ? { lo: 50, hi: 50, occluder: 'vegetation', terrainElDeg: 8 }
+        : { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 },
+    );
+    const vegOff: HorizonMask = { ...vegOn, leaf: 'off' };
+    const fused = applyObservationsToMask(PICTON_SPOT.id, [], {
+      lidarPrior: { leafOnMask: vegOn, leafOffMask: vegOff, datasetLabel: 'NRCAN-HRDEM-1m' },
+    });
+    const vm = buildSeasonViewModel(PICTON_SPOT, fused.leafOnMask, fused.leafOffMask, {
+      year: 2026,
+      representativeDate: '2026-12-21',
+      currentDate: '2026-12-21',
+      provenance: fused.provenance,
+    });
+    const card = renderResultCard(vm, '2026-12-21');
+    const details = card.container.querySelector<HTMLDetailsElement>('details.analysis-details');
+    expect(details).not.toBeNull();
+    const detailsText = details!.textContent ?? '';
+
+    // 1. Bare-branch transmission explicitly labeled estimated
+    expect(detailsText).toMatch(/40% beam \/ 50% diffuse[^)]*estimated|estimated[^)]*40% beam \/ 50% diffuse/i);
+    // 2. Typical cloudiness / DLI explicitly labeled estimated
+    expect(detailsText).toMatch(/Typical day and plant light \(DLI\) figures are estimated/i);
+    // 3. Leaf schedule explicitly labeled estimated
+    expect(detailsText).toMatch(/Tree leaves schedule[^)]*estimated/i);
+    // 4. Lidar tags & growth/crown margins explicitly labeled estimated
+    expect(detailsText).toMatch(/Lidar tree\/structure tags and bare-branch light are estimated[^.]*0 m assumed growth\/crown margin/i);
+    card.unmount();
+
+    // Verify docs/assumptions.md exists and documents every required constant, where used, & calibration plan
+    const assumptionsPath = resolve(process.cwd(), 'docs/assumptions.md');
+    expect(existsSync(assumptionsPath)).toBe(true);
+    const doc = readFileSync(assumptionsPath, 'utf8');
+    for (const token of [
+      'DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE',
+      '0.40',
+      'DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE',
+      '0.50',
+      'DEFAULT_STRUCTURE_MAX_RESIDUAL_M',
+      '0.20',
+      'DEFAULT_VEGETATION_MIN_RESIDUAL_M',
+      '0.50',
+      'canopyThresholdM',
+      '1.5',
+      'assumedLeafOnCrownExtraM',
+      'assumedGrowthSince2022M',
+      'Where Used',
+      'How We Will Calibrate It',
+      'src/engine/mask.ts',
+      'src/geodata/raymarch.ts',
+      'estimateTauBeamFromLightMeter',
+    ]) {
+      expect(doc, `docs/assumptions.md must document "${token}"`).toContain(token);
+    }
+
+    console.info(`[verify 3B.9 details+assumptions] detailsBytes=${detailsText.length} assumptionsBytes=${doc.length}`);
+  });
+
+  it('3B.10 Filtered Dec 8–10 arrive/leave forecast & light-meter tau_beam calibration vs independent math', () => {
+    const hhmmToMin = (t: string | null): number | null => {
+      if (!t) return null;
+      const [h, m] = t.split(':').map(Number);
+      return h! * 60 + m!;
+    };
+
+    const independentFilteredWindow = (date: string, spot: Spot, mask: HorizonMask) => {
+      if (mask.leaf !== 'off' || !mask.occluder?.includes('vegetation')) {
+        return { arriveMin: null as number | null, leaveMin: null as number | null, filteredHours: 0 };
+      }
+      const centerMs = Date.parse(`${date}T00:00:00Z`);
+      let filteredCount = 0;
+      let firstActiveMin: number | null = null;
+      let lastActiveEndMin: number | null = null;
+      for (let tMs = centerMs - 12 * 3600_000; tMs < centerMs + 36 * 3600_000; tMs += 60_000) {
+        const local = getLocalParts(tMs, spot.tz);
+        if (local.date !== date) continue;
+        const pos = noaaSunPosition(new Date(tMs).toISOString(), spot.lat, spot.lon, spot.elevM ?? 0);
+        if (pos.elDegApparent <= 0) continue;
+        const bin = ((Math.round(pos.azDeg) % 360) + 360) % 360;
+        const midEl = 0.5 * (mask.lo[bin]! + mask.hi[bin]!);
+        const terrEl = Math.max(0, mask.terrainElDeg?.[bin] ?? 0);
+        const isClear = pos.elDegApparent > midEl;
+        const isFiltered =
+          mask.occluder[bin] === 'vegetation' &&
+          pos.elDegApparent > terrEl &&
+          pos.elDegApparent <= midEl;
+        if (isFiltered) filteredCount++;
+        if (isFiltered || isClear) {
+          if (firstActiveMin === null) firstActiveMin = local.minuteOfDay;
+          lastActiveEndMin = local.minuteOfDay + 1;
+        }
+      }
+      if (filteredCount === 0 || firstActiveMin === null || lastActiveEndMin === null) {
+        return { arriveMin: null, leaveMin: null, filteredHours: 0 };
+      }
+      return {
+        arriveMin: firstActiveMin,
+        leaveMin: lastActiveEndMin,
+        filteredHours: Number((filteredCount / 60).toFixed(2)),
+      };
+    };
+
+    // (a) Pure-filtered Dec 8–10 leaf-off vegetation over 8° terrain
+    const pureVegOff = makeTypedHorizonMask(PICTON_SPOT.id, 'off', (az) =>
+      az >= 120 && az <= 240
+        ? { lo: 50, hi: 50, occluder: 'vegetation', terrainElDeg: 8 }
+        : { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 },
+    );
+    const pureRows = computeSevenDayForecast(PICTON_SPOT, pureVegOff, '2026-12-08', 3);
+    expect(pureRows).toHaveLength(3);
+    for (const row of pureRows) {
+      const ind = independentFilteredWindow(row.date, PICTON_SPOT, pureVegOff);
+      expect(row.predictedArrive).toBeNull();
+      expect(row.filteredArrive).not.toBeNull();
+      expect(row.filteredLeave).not.toBeNull();
+      expect(Math.abs(hhmmToMin(row.filteredArrive)! - ind.arriveMin!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(hhmmToMin(row.filteredLeave)! - ind.leaveMin!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(row.filteredHours - ind.filteredHours)).toBeLessThanOrEqual(0.04);
+      expect(row.filteredHours).toBeGreaterThan(5.0);
+    }
+
+    // (b) Mixed clear + bare-branch shoulders Dec 8–10 (midday 16° gap gives clear sun, flanks 50° give filtered)
+    const mixedVegOff = makeTypedHorizonMask(PICTON_SPOT.id, 'off', (az) => {
+      if (az >= 165 && az <= 195) {
+        return { lo: 16, hi: 16, occluder: 'vegetation', terrainElDeg: 8 };
+      }
+      if (az >= 120 && az <= 240) {
+        return { lo: 50, hi: 50, occluder: 'vegetation', terrainElDeg: 8 };
+      }
+      return { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 };
+    });
+    const mixedRows = computeSevenDayForecast(PICTON_SPOT, mixedVegOff, '2026-12-08', 3);
+    for (const row of mixedRows) {
+      const ind = independentFilteredWindow(row.date, PICTON_SPOT, mixedVegOff);
+      expect(row.predictedArrive).not.toBeNull();
+      expect(hhmmToMin(row.filteredArrive)!).toBeLessThan(hhmmToMin(row.predictedArrive)!);
+      expect(hhmmToMin(row.filteredLeave)!).toBeGreaterThan(hhmmToMin(row.predictedLeave)!);
+      expect(Math.abs(hhmmToMin(row.filteredArrive)! - ind.arriveMin!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(hhmmToMin(row.filteredLeave)! - ind.leaveMin!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(row.filteredHours - ind.filteredHours)).toBeLessThanOrEqual(0.04);
+    }
+
+    // (c) 'structure', 'terrain', and leaf:'on' MUST report null/0 filtered window on Dec 8–10
+    for (const opaqueMask of [
+      makeTypedHorizonMask(PICTON_SPOT.id, 'off', (az) =>
+        az >= 120 && az <= 240
+          ? { lo: 50, hi: 50, occluder: 'structure', terrainElDeg: 8 }
+          : { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 },
+      ),
+      makeTypedHorizonMask(PICTON_SPOT.id, 'off', (az) =>
+        az >= 120 && az <= 240
+          ? { lo: 50, hi: 50, occluder: 'terrain', terrainElDeg: 8 }
+          : { lo: 0, hi: 0, occluder: 'terrain', terrainElDeg: 0 },
+      ),
+      { ...pureVegOff, leaf: 'on' as const },
+    ]) {
+      const rows = computeSevenDayForecast(PICTON_SPOT, opaqueMask, '2026-12-08', 3);
+      for (const row of rows) {
+        expect(row.filteredArrive).toBeNull();
+        expect(row.filteredLeave).toBeNull();
+        expect(row.filteredHours).toBe(0);
+      }
+    }
+
+    // (d) Light-meter tau_beam calibration: diffuse-subtracted
+    const diffSub = estimateTauBeamFromLightMeter({
+      time: '12:15',
+      unit: 'lux',
+      openReading: 62000,
+      underCanopyReading: 30000,
+      ambientShadeReading: 10000,
+    });
+    const indDiffTau = (30000 - 10000) / (62000 - 10000);
+    expect(diffSub.method).toBe('diffuse-subtracted');
+    expect(Math.abs(diffSub.tauBeamEst - indDiffTau)).toBeLessThanOrEqual(0.002);
+    expect(Math.abs(diffSub.deltaVsDefault - (diffSub.tauBeamEst - 0.4))).toBeLessThanOrEqual(0.002);
+
+    // Clamping checks for diffuse-subtracted
+    const clampedZero = estimateTauBeamFromLightMeter({
+      openReading: 50000,
+      underCanopyReading: 8000,
+      ambientShadeReading: 10000,
+    });
+    expect(clampedZero.tauBeamEst).toBe(0);
+    expect(clampedZero.deltaVsDefault).toBeCloseTo(-0.4, 3);
+
+    const clampedOne = estimateTauBeamFromLightMeter({
+      openReading: 50000,
+      underCanopyReading: 55000,
+      ambientShadeReading: 10000,
+    });
+    expect(clampedOne.tauBeamEst).toBe(1);
+    expect(clampedOne.deltaVsDefault).toBeCloseTo(0.6, 3);
+
+    // (e) Light-meter tau_beam calibration: clear-sky-deconvolved vs independent NOAA + Ineichen
+    const calTime = '12:00';
+    const calDate = '2026-12-09';
+    const calIso = '2026-12-09T12:00:00-05:00';
+    const openLux = 50000;
+    const underLux = 22500;
+    const calPos = noaaSunPosition(calIso, PICTON_SPOT.lat, PICTON_SPOT.lon, PICTON_SPOT.elevM ?? 0);
+    const calIrr = independentIneichen(calIso, PICTON_SPOT.lat, PICTON_SPOT.lon, PICTON_SPOT.elevM ?? 0);
+    const indEffSvf = independentEffectiveSvf(pureVegOff, 0.5);
+    const indDirectHoriz = calIrr.dni * Math.sin(calPos.elDegApparent * D2R);
+    const indDeconvTau =
+      ((underLux / openLux) * (indDirectHoriz + calIrr.dhi) - indEffSvf * calIrr.dhi) /
+      indDirectHoriz;
+
+    const deconv = estimateTauBeamFromLightMeter(
+      { time: calTime, openReading: openLux, underCanopyReading: underLux },
+      { spot: PICTON_SPOT, date: calDate, mask: pureVegOff },
+    );
+    expect(deconv.method).toBe('clear-sky-deconvolved');
+    expect(Math.abs(deconv.tauBeamEst - indDeconvTau)).toBeLessThanOrEqual(0.002);
+    expect(Math.abs(deconv.deltaVsDefault - (deconv.tauBeamEst - 0.4))).toBeLessThanOrEqual(0.002);
+
+    // (f) Validation rejections
+    expect(() =>
+      estimateTauBeamFromLightMeter({ openReading: 0, underCanopyReading: 100 }),
+    ).toThrow();
+    expect(() =>
+      estimateTauBeamFromLightMeter({ openReading: -10, underCanopyReading: 100 }),
+    ).toThrow();
+    expect(() =>
+      estimateTauBeamFromLightMeter({ openReading: 1000, underCanopyReading: -1 }),
+    ).toThrow();
+    expect(() =>
+      estimateTauBeamFromLightMeter({
+        openReading: 1000,
+        underCanopyReading: 500,
+        ambientShadeReading: 1000,
+      }),
+    ).toThrow();
+    expect(() =>
+      estimateTauBeamFromLightMeter({
+        openReading: 1000,
+        underCanopyReading: 500,
+        ambientShadeReading: -5,
+      }),
+    ).toThrow();
+    expect(() =>
+      estimateTauBeamFromLightMeter({
+        time: '25:00',
+        openReading: 1000,
+        underCanopyReading: 500,
+      }),
+    ).toThrow();
+
+    console.info(
+      `[verify 3B.10 dec8-10+tau] dec9=${pureRows[1]!.filteredArrive}–${pureRows[1]!.filteredLeave}(${pureRows[1]!.filteredHours}h) diffSub=${diffSub.tauBeamEst.toFixed(4)}(ind=${indDiffTau.toFixed(4)}) deconv=${deconv.tauBeamEst.toFixed(4)}(ind=${indDeconvTau.toFixed(4)},delta=${deconv.deltaVsDefault})`,
     );
   });
 });

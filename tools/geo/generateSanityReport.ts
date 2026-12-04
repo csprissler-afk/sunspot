@@ -6,7 +6,7 @@
  *
  * All outputs stay strictly in gitignored `data/geodata/reports/` with zero raw coordinates.
  *
- * Usage: node tools/geo/generateSanityReport.ts [--start-date=YYYY-MM-DD]
+ * Usage: node tools/geo/generateSanityReport.ts [--start-date=YYYY-MM-DD] [--days=7]
  */
 import './_register.ts';
 import fs from 'node:fs';
@@ -41,6 +41,17 @@ function parseStartDate(tz: string): string {
   const arg = process.argv.find((a) => a.startsWith('--start-date='));
   if (arg) return arg.slice('--start-date='.length);
   return getTodayInTz(tz);
+}
+
+function parseDays(defaultDays = 7): number {
+  const arg = process.argv.find((a) => a.startsWith('--days='));
+  if (!arg) return defaultDays;
+  const raw = arg.slice('--days='.length).trim();
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 366) {
+    throw new Error(`Invalid --days="${raw}"; expected integer between 1 and 366.`);
+  }
+  return parsed;
 }
 
 function summarizeCardinals(bins: SurfaceAnalysisResult['bins']): string {
@@ -122,6 +133,7 @@ async function main(): Promise<void> {
   );
 
   const startDate = parseStartDate(spots[0]!.tz);
+  const days = parseDays(7);
   const year = startDate.slice(0, 4);
   const mdLines: string[] = [
     '# SunSpot Phase 3 — Geodata Sanity Report (Anonymized)',
@@ -171,10 +183,11 @@ async function main(): Promise<void> {
 
     const forecast = geodata.computeSevenDayForecast(
       spotWithElev,
-      analysis.combinedMask,
+      analysis.leafOffMask,
       startDate,
-      7,
+      days,
       engine.evaluateDay,
+      engine.sunPosition,
     );
 
     const sunPaths = geodata.buildSunPathSeries(
@@ -256,23 +269,32 @@ async function main(): Promise<void> {
       `- **Cardinals (max combined vs terrain):** ${summarizeCardinals(analysis.bins)}`,
       `- **Plots:** \`canopy-map-40m.svg\`, \`${spot.id}.canopy-hist.svg\`, \`${spot.id}.horizon.svg\``,
       '',
-      `### Next 7 Days (${spot.tz})`,
-      '| Date | Sunrise–Sunset | Sun Arrives (band) | Sun Leaves (band) | Direct Sun [min, max] h | Clear kWh/m² | Status |',
-      '|---|---|---|---|---|---:|---|',
+      `### Forecast (${days} day${days === 1 ? '' : 's'} from ${startDate}, ${spot.tz}, leaf-off prior)`,
+      '| Date | Sunrise–Sunset | Clear Sun Arrives (band) | Clear Sun Leaves (band) | Direct Sun [min, max] h | Filtered Bare-Branch | Filtered h | Clear Energy [Evg, Dec] kWh/m² | Clear DLI [Evg, Dec] mol/m²/d | Status |',
+      '|---|---|---|---|---|---:|---:|---:|---:|---|',
     );
 
     for (const row of forecast) {
       const arr =
         row.predictedArrive && row.earliestArrive
           ? `${row.predictedArrive} (from ${row.earliestArrive})`
-          : (row.predictedArrive ?? 'none');
+          : (row.predictedArrive ?? 'no clear-sun hours');
       const lve =
         row.predictedLeave && row.latestLeave
           ? `${row.predictedLeave} (to ${row.latestLeave})`
-          : (row.predictedLeave ?? 'none');
-      const statusCell = row.statusLabel ?? 'ok';
+          : (row.predictedLeave ?? 'no clear-sun hours');
+      const filtWindow =
+        row.filteredArrive && row.filteredLeave
+          ? `${row.filteredArrive}–${row.filteredLeave}`
+          : 'none';
+      const energyRange = `${row.clearEnergyRangeKWhM2[0].toFixed(2)}–${row.clearEnergyRangeKWhM2[1].toFixed(2)}`;
+      const dliRange = `${row.clearDliRangeMol[0].toFixed(2)}–${row.clearDliRangeMol[1].toFixed(2)}`;
+      const statusCell =
+        row.statusLabel && row.filteredHours > 0
+          ? `${row.statusLabel}; ${row.filteredHours.toFixed(2)} h bare-branch filtered`
+          : (row.statusLabel ?? 'ok');
       mdLines.push(
-        `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${row.clearEnergyKWhM2.toFixed(2)} | ${statusCell} |`,
+        `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${filtWindow} | ${row.filteredHours.toFixed(2)} h | ${energyRange} | ${dliRange} | ${statusCell} |`,
       );
     }
     mdLines.push('');

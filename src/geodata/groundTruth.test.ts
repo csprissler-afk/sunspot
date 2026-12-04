@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { HorizonMask, Spot } from '../../contracts/types.ts';
+import type { HorizonMask, OccluderKind, Spot } from '../../contracts/types.ts';
+import { clearSky, effectiveSvf, sunPosition } from '../engine/index.ts';
 import {
   compareGroundTruthEntry,
   computeSevenDayForecast,
+  estimateTauBeamFromLightMeter,
   formatGroundTruthReport,
   localDateTimeToUtcIso,
 } from './groundTruth.ts';
@@ -136,5 +138,217 @@ describe('groundTruth validator (two-timestamp dappled/clear transitions)', () =
       expect(r.predictedArrive).toBeNull();
       expect(r.statusLabel).toBe('no clear-sun hours (leaf-on Oct 2022 lidar)');
     }
+  });
+});
+
+describe('Post-3B filtered bare-branch forecast & light-meter tau_beam calibration', () => {
+  it('computes filtered arrive/leave, filteredHours, and [evergreen, deciduous] energy/DLI for Dec 8–10 leaf-off vegetation vs opaque structure/terrain', () => {
+    const buildMask = (
+      leaf: 'on' | 'off',
+      occluderKind: OccluderKind,
+      maskDeg: number,
+      terrainDeg: number,
+    ): HorizonMask => ({
+      spotId: PICTON_SPOT.id,
+      leaf,
+      binDeg: 1,
+      lo: new Array<number>(360).fill(maskDeg),
+      hi: new Array<number>(360).fill(maskDeg),
+      occluder: new Array<OccluderKind>(360).fill(occluderKind),
+      terrainElDeg: new Array<number>(360).fill(terrainDeg),
+    });
+
+    // Dec 8–10: max solar elevation at Picton is ~23.2°, so 35° vegetation blocks all clear sun,
+    // while sun clears 8° bare-earth terrain for ~5.5+ hours of bare-branch filtered light.
+    const vegOffMask = buildMask('off', 'vegetation', 35, 8);
+    const vegRows = computeSevenDayForecast(PICTON_SPOT, vegOffMask, '2026-12-08', 3);
+    expect(vegRows).toHaveLength(3);
+    expect(vegRows[1]!.date).toBe('2026-12-09');
+    for (const r of vegRows) {
+      expect(r.predictedArrive).toBeNull();
+      expect(r.predictedLeave).toBeNull();
+      expect(r.directSunH).toEqual([0, 0]);
+      expect(r.filteredArrive).toMatch(/^\d{2}:\d{2}$/);
+      expect(r.filteredLeave).toMatch(/^\d{2}:\d{2}$/);
+      expect(r.filteredArrive! < r.filteredLeave!).toBe(true);
+      expect(r.filteredHours).toBeGreaterThan(4.0);
+      expect(r.clearEnergyRangeKWhM2[0]).toBeGreaterThan(0);
+      expect(r.clearEnergyRangeKWhM2[1]).toBeGreaterThan(r.clearEnergyRangeKWhM2[0]);
+      expect(r.clearDliRangeMol[0]).toBeCloseTo(r.clearEnergyRangeKWhM2[0] * 7.2, 0);
+      expect(r.clearDliRangeMol[1]).toBeGreaterThan(r.clearDliRangeMol[0]);
+    }
+
+    // Same geometry tagged 'structure' or 'terrain' or leaf 'on' -> strictly opaque, zero filtered window
+    for (const opaqueMask of [
+      buildMask('off', 'structure', 35, 8),
+      buildMask('off', 'terrain', 35, 35),
+      buildMask('on', 'vegetation', 35, 8),
+    ]) {
+      const opaqueRows = computeSevenDayForecast(PICTON_SPOT, opaqueMask, '2026-12-09', 1);
+      const r = opaqueRows[0]!;
+      expect(r.filteredArrive).toBeNull();
+      expect(r.filteredLeave).toBeNull();
+      expect(r.filteredHours).toBe(0);
+      expect(r.clearEnergyRangeKWhM2[0]).toBe(r.clearEnergyRangeKWhM2[1]);
+      expect(r.clearDliRangeMol[0]).toBe(r.clearDliRangeMol[1]);
+    }
+
+    // Mixed clear + filtered day (East/West 35° vegetation over 5° terrain, open South) ->
+    // filtered window wraps clear-sun window (filteredArrive < predictedArrive < predictedLeave < filteredLeave)
+    const ewLo = new Array<number>(360).fill(0);
+    const ewHi = new Array<number>(360).fill(0);
+    const ewOccl = new Array<OccluderKind>(360).fill('terrain');
+    const ewTerr = new Array<number>(360).fill(0);
+    for (let az = 0; az < 360; az++) {
+      if ((az >= 45 && az <= 150) || (az >= 210 && az <= 315)) {
+        ewLo[az] = 35;
+        ewHi[az] = 35;
+        ewOccl[az] = 'vegetation';
+        ewTerr[az] = 5;
+      }
+    }
+    const mixedRow = computeSevenDayForecast(
+      PICTON_SPOT,
+      { spotId: PICTON_SPOT.id, leaf: 'off', binDeg: 1, lo: ewLo, hi: ewHi, occluder: ewOccl, terrainElDeg: ewTerr },
+      '2026-12-09',
+      1,
+    )[0]!;
+    expect(mixedRow.predictedArrive).not.toBeNull();
+    expect(mixedRow.predictedLeave).not.toBeNull();
+    expect(mixedRow.filteredArrive).not.toBeNull();
+    expect(mixedRow.filteredLeave).not.toBeNull();
+    expect(mixedRow.filteredArrive! < mixedRow.predictedArrive!).toBe(true);
+    expect(mixedRow.filteredLeave! > mixedRow.predictedLeave!).toBe(true);
+    expect(mixedRow.filteredHours).toBeGreaterThan(0);
+    expect(mixedRow.clearEnergyRangeKWhM2[1]).toBeGreaterThan(mixedRow.clearEnergyRangeKWhM2[0]);
+  });
+
+  it('estimates tau_beam via diffuse subtraction, clear-sky deconvolution, and raw-ratio fallback with validation', () => {
+    // 1. Diffuse-subtracted method: (12400 - 3200) / (28000 - 3200) = 9200 / 24800 = 0.370967...
+    const diffSub = estimateTauBeamFromLightMeter({
+      time: '12:15',
+      unit: 'lux',
+      openReading: 28000,
+      underCanopyReading: 12400,
+      ambientShadeReading: 3200,
+    });
+    expect(diffSub.method).toBe('diffuse-subtracted');
+    expect(diffSub.rawRatio).toBeCloseTo(12400 / 28000, 3);
+    expect(diffSub.tauBeamEst).toBeCloseTo(9200 / 24800, 3);
+    expect(diffSub.deltaVsDefault).toBeCloseTo(diffSub.tauBeamEst - 0.4, 3);
+
+    // Clamps cleanly to [0, 1]
+    const clampLo = estimateTauBeamFromLightMeter({
+      openReading: 1000,
+      underCanopyReading: 50,
+      ambientShadeReading: 200,
+    });
+    expect(clampLo.tauBeamEst).toBe(0);
+    expect(clampLo.deltaVsDefault).toBeCloseTo(-0.4, 3);
+
+    const clampHi = estimateTauBeamFromLightMeter({
+      openReading: 1000,
+      underCanopyReading: 1050,
+      ambientShadeReading: 200,
+    });
+    expect(clampHi.tauBeamEst).toBe(1);
+    expect(clampHi.deltaVsDefault).toBeCloseTo(0.6, 3);
+
+    // 2. Clear-sky deconvolution on Dec 9 12:00 EST at Picton under a 35° vegetation leaf-off mask
+    const vegOffMask: HorizonMask = {
+      spotId: PICTON_SPOT.id,
+      leaf: 'off',
+      binDeg: 1,
+      lo: new Array<number>(360).fill(35),
+      hi: new Array<number>(360).fill(35),
+      occluder: new Array<OccluderKind>(360).fill('vegetation'),
+      terrainElDeg: new Array<number>(360).fill(8),
+    };
+    const dec9Utc = localDateTimeToUtcIso('2026-12-09', '12:00', PICTON_SPOT.tz);
+    const pos = sunPosition(dec9Utc, PICTON_SPOT.lat, PICTON_SPOT.lon, PICTON_SPOT.elevM);
+    const irr = clearSky(dec9Utc, {
+      lat: PICTON_SPOT.lat,
+      lon: PICTON_SPOT.lon,
+      elevM: PICTON_SPOT.elevM,
+    });
+    const cosZ = Math.cos(((90 - pos.elDegApparent) * Math.PI) / 180);
+    const eff = effectiveSvf(vegOffMask);
+    const trueTau = 0.45;
+    const synthOpenWM2 = irr.dni * cosZ + irr.dhi;
+    const synthCanopyWM2 = trueTau * irr.dni * cosZ + eff * irr.dhi;
+
+    const deconv = estimateTauBeamFromLightMeter(
+      {
+        time: '12:00',
+        unit: 'W/m2',
+        openReading: synthOpenWM2,
+        underCanopyReading: synthCanopyWM2,
+      },
+      { spot: PICTON_SPOT, date: '2026-12-09', mask: vegOffMask },
+    );
+    expect(deconv.method).toBe('clear-sky-deconvolved');
+    expect(deconv.tauBeamEst).toBeCloseTo(trueTau, 3);
+    expect(deconv.deltaVsDefault).toBeCloseTo(0.05, 3);
+    expect(deconv.effectiveDiffuseSvf).toBeCloseTo(eff, 3);
+
+    // 3. Raw-ratio fallback when neither ambientShadeReading nor clear-sky context is given
+    const rawOnly = estimateTauBeamFromLightMeter({
+      openReading: 20000,
+      underCanopyReading: 9600,
+    });
+    expect(rawOnly.method).toBe('raw-ratio');
+    expect(rawOnly.tauBeamEst).toBeCloseTo(0.48, 3);
+    expect(rawOnly.deltaVsDefault).toBeCloseTo(0.08, 3);
+
+    // 4. Twilight fallback to raw-ratio when DNI*cosZ <= 10 W/m2
+    const twilight = estimateTauBeamFromLightMeter(
+      { time: '16:40', openReading: 100, underCanopyReading: 40 },
+      { spot: PICTON_SPOT, date: '2026-12-09', mask: vegOffMask },
+    );
+    expect(twilight.method).toBe('raw-ratio');
+    expect(twilight.tauBeamEst).toBeCloseTo(0.4, 3);
+
+    // 5. Validation errors
+    expect(() =>
+      estimateTauBeamFromLightMeter({ openReading: 0, underCanopyReading: 10 }),
+    ).toThrow(/openReading/);
+    expect(() =>
+      estimateTauBeamFromLightMeter({ openReading: 1000, underCanopyReading: -5 }),
+    ).toThrow(/underCanopyReading/);
+    expect(() =>
+      estimateTauBeamFromLightMeter({
+        openReading: 1000,
+        underCanopyReading: 400,
+        ambientShadeReading: -1,
+      }),
+    ).toThrow(/ambientShadeReading/);
+    expect(() =>
+      estimateTauBeamFromLightMeter({
+        openReading: 1000,
+        underCanopyReading: 400,
+        ambientShadeReading: 1000,
+      }),
+    ).toThrow(/ambientShadeReading/);
+
+    // 6. Integration in compareGroundTruthEntry + formatGroundTruthReport
+    const compWithMeter = compareGroundTruthEntry(PICTON_SPOT, vegOffMask, {
+      id: 'dec9-meter',
+      spotId: PICTON_SPOT.id,
+      date: '2026-12-09',
+      arrival: { firstDappled: '08:30' },
+      skyCondition: 'clear',
+      lightMeter: {
+        time: '12:15',
+        unit: 'lux',
+        openReading: 30000,
+        underCanopyReading: 15000,
+        ambientShadeReading: 3000,
+      },
+    });
+    expect(compWithMeter.lightMeterCalibration).toBeDefined();
+    expect(compWithMeter.lightMeterCalibration!.tauBeamEst).toBeCloseTo(12000 / 27000, 3);
+    const md = formatGroundTruthReport([compWithMeter]);
+    expect(md).toContain('Light-Meter τ_beam Calibration');
+    expect(md).toContain('diffuse-subtracted');
   });
 });

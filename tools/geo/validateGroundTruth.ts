@@ -10,7 +10,7 @@
  *
  * Usage:
  *   node tools/geo/validateGroundTruth.ts report
- *   node tools/geo/validateGroundTruth.ts log --spot=middle --date=2026-11-29 --arrive-dappled=09:15 --arrive-clear=09:35 --depart-clear=15:05 --depart-dappled=15:20 [--sky=clear] [--notes="..."]
+ *   node tools/geo/validateGroundTruth.ts log --spot=middle --date=2026-11-29 --arrive-dappled=09:15 --arrive-clear=09:35 --depart-clear=15:05 --depart-dappled=15:20 [--meter-open=28000 --meter-canopy=12500 --meter-shade=3200 --meter-time=12:15 --meter-unit=lux] [--sky=clear] [--notes="..."]
  *   node tools/geo/validateGroundTruth.ts serve [--port=4175]
  */
 import './_register.ts';
@@ -21,6 +21,7 @@ import type { HorizonMask, Spot } from '../../contracts/types.ts';
 import type {
   GroundTruthComparison,
   GroundTruthEntry,
+  GroundTruthLightMeterReading,
   GroundTruthSkyCondition,
   SurfaceGrid,
 } from '../../src/geodata/types.ts';
@@ -82,15 +83,25 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
       const cached = JSON.parse(
         fs.readFileSync(cachedPath, 'utf8'),
       ) as StoredSpotMaskReport;
-      spotsById.set(s.id, { ...s, elevM: Math.round(cached.spotGroundElevM) });
-      masksBySpotId.set(s.id, cached.combinedMask);
+      spotsById.set(s.id, {
+        ...s,
+        elevM: Math.round(cached.spotGroundElevM),
+        slopeDeg: cached.localTilt?.slopeDeg,
+        aspectDeg: cached.localTilt?.aspectDeg,
+      });
+      masksBySpotId.set(s.id, cached.leafOffMask ?? cached.combinedMask);
     } else if (clips) {
       const analysis = geodata.analyzeSurface(s, clips.dsm1m, clips.dtm1m, {
         farDsm: clips.dsm2m,
         farDtm: clips.dtm2m,
       });
-      spotsById.set(s.id, { ...s, elevM: Math.round(analysis.spotGroundElevM) });
-      masksBySpotId.set(s.id, analysis.combinedMask);
+      spotsById.set(s.id, {
+        ...s,
+        elevM: Math.round(analysis.spotGroundElevM),
+        slopeDeg: analysis.localTilt.slopeDeg,
+        aspectDeg: analysis.localTilt.aspectDeg,
+      });
+      masksBySpotId.set(s.id, analysis.leafOffMask);
     } else {
       throw new Error(
         `Missing both cached mask (${cachedPath}) and surface clips in data/geodata/clips/. Run fetchClips.ts first.`,
@@ -220,7 +231,11 @@ function renderLocalHtmlPage(
   const rowsHtml = comparisons
     .map((c) => {
       const e = c.entry;
-      const renderRow = (label: string, t: GroundTruthComparison['arrival']) => {
+      const cal = c.lightMeterCalibration;
+      const calCellHtml = cal
+        ? `<td rowspan="2"><strong>${escapeHtml(cal.tauBeamEst.toFixed(3))}</strong> (${escapeHtml(cal.deltaVsDefault >= 0 ? '+' : '')}${escapeHtml(cal.deltaVsDefault.toFixed(3))} vs 0.40)<br><small>${escapeHtml(cal.method)}${cal.time ? ` @ ${escapeHtml(cal.time)}` : ''}</small><br><small>${escapeHtml(String(cal.underCanopyReading))}/${escapeHtml(String(cal.openReading))} ${escapeHtml(cal.unit)}${cal.ambientShadeReading !== null ? ` (shade ${escapeHtml(String(cal.ambientShadeReading))})` : ''}</small></td>`
+        : '<td rowspan="2">—</td>';
+      const renderRow = (label: string, t: GroundTruthComparison['arrival'], includeCalCell: boolean) => {
         const predLabel =
           t.predictedTime ?? 'no clear-sun hours (leaf-on Oct 2022 lidar)';
         return `
@@ -235,9 +250,10 @@ function renderLocalHtmlPage(
           <td>${escapeHtml(fmtMin(t.errVsClearSunMin))}</td>
           <td>${escapeHtml(fmtDeg(t.impliedElDeltaVsDappledDeg))} / ${escapeHtml(fmtDeg(t.impliedElDeltaVsClearSunDeg))}</td>
           <td>${renderStatusBadge(t.status, t.consistentWithBareBranchTransmission)}</td>
+          ${includeCalCell ? calCellHtml : ''}
         </tr>`;
       };
-      return renderRow('Arrival', c.arrival) + renderRow('Departure', c.departure);
+      return renderRow('Arrival', c.arrival, true) + renderRow('Departure', c.departure, false);
     })
     .join('\n');
 
@@ -355,6 +371,21 @@ function renderLocalHtmlPage(
     <label>Notes
       <input type="text" name="notes" placeholder="e.g. bare deciduous edge" />
     </label>
+    <label>Light meter — Time (optional)
+      <input type="time" name="meterTime" />
+    </label>
+    <label>Light meter — Open direct sun (optional)
+      <input type="number" step="any" min="0" name="meterOpen" placeholder="e.g. 28000" />
+    </label>
+    <label>Light meter — Under bare canopy
+      <input type="number" step="any" min="0" name="meterCanopy" placeholder="e.g. 12500" />
+    </label>
+    <label>Light meter — Ambient shade (optional)
+      <input type="number" step="any" min="0" name="meterShade" placeholder="e.g. 3200" />
+    </label>
+    <label>Light meter — Unit
+      <input type="text" name="meterUnit" value="lux" placeholder="lux" />
+    </label>
     <button type="submit" style="align-self:end;">Log &amp; Compare</button>
   </form>
 
@@ -365,11 +396,11 @@ function renderLocalHtmlPage(
         <th>Spot</th><th>Date</th><th>Transition</th><th>Predicted (Band)</th>
         <th>Dappled Obs</th><th>Clear-Sun Obs</th>
         <th>Err vs Dappled</th><th>Err vs Clear</th>
-        <th>Implied ΔEl (Dap / Clr)</th><th>Verdict</th>
+        <th>Implied ΔEl (Dap / Clr)</th><th>Verdict</th><th>τ_beam (Meter)</th>
       </tr>
     </thead>
     <tbody>
-      ${rowsHtml || '<tr><td colspan="10">No observations logged yet.</td></tr>'}
+      ${rowsHtml || '<tr><td colspan="11">No observations logged yet.</td></tr>'}
     </tbody>
   </table>
 
@@ -591,6 +622,47 @@ async function runReport(): Promise<void> {
   console.log(geodata.formatGroundTruthReport(comparisons));
 }
 
+function parseOptionalLightMeter(raw: {
+  openRaw?: string;
+  canopyRaw?: string;
+  shadeRaw?: string;
+  timeRaw?: string;
+  unitRaw?: string;
+}): GroundTruthLightMeterReading | undefined {
+  const openStr = raw.openRaw?.trim() ?? '';
+  const canopyStr = raw.canopyRaw?.trim() ?? '';
+  const shadeStr = raw.shadeRaw?.trim() ?? '';
+  const timeStr = raw.timeRaw?.trim() ?? '';
+  const unitStr = raw.unitRaw?.trim() ?? '';
+
+  if (!openStr && !canopyStr && !shadeStr && !timeStr) {
+    return undefined;
+  }
+  if (!openStr || !canopyStr) {
+    throw new Error(
+      'Both open and under-canopy light-meter readings are required when logging light-meter calibration.',
+    );
+  }
+  const openReading = Number(openStr);
+  const underCanopyReading = Number(canopyStr);
+  const ambientShadeReading = shadeStr ? Number(shadeStr) : undefined;
+
+  if (!Number.isFinite(openReading) || !Number.isFinite(underCanopyReading)) {
+    throw new Error('Invalid numeric light-meter open/canopy reading.');
+  }
+  if (ambientShadeReading !== undefined && !Number.isFinite(ambientShadeReading)) {
+    throw new Error('Invalid numeric light-meter ambient shade reading.');
+  }
+
+  return {
+    openReading,
+    underCanopyReading,
+    ...(ambientShadeReading !== undefined ? { ambientShadeReading } : {}),
+    ...(timeStr ? { time: timeStr } : {}),
+    ...(unitStr ? { unit: unitStr } : {}),
+  };
+}
+
 async function runLog(): Promise<void> {
   const geodata = await import('../../src/geodata/index.ts');
   const engine = await import('../../src/engine/index.ts');
@@ -599,13 +671,21 @@ async function runLog(): Promise<void> {
   const date = parseFlag('--date=');
   if (!spotId || !date) {
     throw new Error(
-      'Usage: node tools/geo/validateGroundTruth.ts log --spot=<id> --date=YYYY-MM-DD [--arrive-dappled=HH:MM] [--arrive-clear=HH:MM] [--depart-clear=HH:MM] [--depart-dappled=HH:MM] [--sky=clear] [--notes=...]',
+      'Usage: node tools/geo/validateGroundTruth.ts log --spot=<id> --date=YYYY-MM-DD [--arrive-dappled=HH:MM] [--arrive-clear=HH:MM] [--depart-clear=HH:MM] [--depart-dappled=HH:MM] [--meter-open=N --meter-canopy=N --meter-shade=N --meter-time=HH:MM --meter-unit=lux] [--sky=clear] [--notes=...]',
     );
   }
 
   const skyRaw = parseFlag('--sky=') ?? 'clear';
   const skyCondition: GroundTruthSkyCondition =
     skyRaw === 'mostly-clear' || skyRaw === 'hazy' ? skyRaw : 'clear';
+
+  const lightMeter = parseOptionalLightMeter({
+    openRaw: parseFlag('--meter-open='),
+    canopyRaw: parseFlag('--meter-canopy='),
+    shadeRaw: parseFlag('--meter-shade='),
+    timeRaw: parseFlag('--meter-time='),
+    unitRaw: parseFlag('--meter-unit='),
+  });
 
   const entry: GroundTruthEntry = {
     id: `${spotId}-${date}-${Date.now()}`,
@@ -620,6 +700,7 @@ async function runLog(): Promise<void> {
       lastDappled: parseFlag('--depart-dappled='),
     },
     skyCondition,
+    ...(lightMeter ? { lightMeter } : {}),
     notes: parseFlag('--notes='),
     loggedAtUtc: new Date().toISOString(),
   };
@@ -742,6 +823,14 @@ async function runServe(): Promise<void> {
             return v ? v : undefined;
           };
 
+          const lightMeter = parseOptionalLightMeter({
+            openRaw: params.get('meterOpen') ?? undefined,
+            canopyRaw: params.get('meterCanopy') ?? undefined,
+            shadeRaw: params.get('meterShade') ?? undefined,
+            timeRaw: params.get('meterTime') ?? undefined,
+            unitRaw: params.get('meterUnit') ?? undefined,
+          });
+
           const entry: GroundTruthEntry = {
             id: `${spotId}-${date}-${Date.now()}`,
             spotId,
@@ -755,15 +844,33 @@ async function runServe(): Promise<void> {
               lastDappled: cleanTime('departDappled'),
             },
             skyCondition,
+            ...(lightMeter ? { lightMeter } : {}),
             notes: params.get('notes')?.trim() || undefined,
             loggedAtUtc: new Date().toISOString(),
           };
+
+          // Validate transitions + light-meter τ_beam calibration before persisting
+          const spot = state.spotsById.get(spotId);
+          const mask = state.masksBySpotId.get(spotId);
+          if (!spot || !mask) {
+            throw new Error(`Unknown spotId "${spotId}" in data/test-spots.json.`);
+          }
+          const comp = geodata.compareGroundTruthEntry(
+            spot,
+            mask,
+            entry,
+            engine.evaluateDay,
+            engine.sunPosition,
+          );
 
           const entries = loadGroundTruthEntries();
           entries.push(entry);
           saveGroundTruthEntries(entries);
 
-          const html = await getPageHtml(`Logged observation for ${spotId} on ${date}.`);
+          const calMsg = comp.lightMeterCalibration
+            ? ` (τ_beam ≈ ${comp.lightMeterCalibration.tauBeamEst.toFixed(3)}, ${comp.lightMeterCalibration.method})`
+            : '';
+          const html = await getPageHtml(`Logged observation for ${spotId} on ${date}${calMsg}.`);
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(html);
         })().catch((err) => {

@@ -5,18 +5,21 @@ import type {
   SunCategory,
 } from '@contracts/types';
 import {
+  azToBin,
   DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
   DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
   effectiveSvf,
   evaluateDay,
   hasVegetationOccluder,
   seasonSummary,
+  sunPosition,
   svf,
 } from '@src/engine';
 import {
   collectUncertainBinsForDate,
   computeSeasonalPhotoAdvice,
   evaluateSeasonMaskCoverage,
+  findLocalDayStartMs,
   getTodayCalendarDateInTz,
 } from './maskUpdater';
 import type {
@@ -251,6 +254,36 @@ function deriveSeasonPlantVerdict(
 }
 
 /**
+ * Identifies 5-minute `day.series` points receiving bare-branch beam transmission under
+ * leaf-off `'vegetation'` above `terrainElDeg`, matching `src/engine/day.ts`.
+ */
+export function computeDaySeriesFiltered(
+  spot: Spot,
+  dateStr: string,
+  dayMask: HorizonMask,
+  series: ReadonlyArray<{ t: string; wM2: number; lit: boolean | null }>,
+): boolean[] {
+  if (dayMask.leaf !== 'off' || !dayMask.occluder || !hasVegetationOccluder(dayMask)) {
+    return series.map(() => false);
+  }
+  const dayStartMs = findLocalDayStartMs(dateStr, spot.tz);
+  const elevM = spot.elevM ?? 0;
+  const occluder = dayMask.occluder;
+  const terrainElArr = dayMask.terrainElDeg;
+
+  return series.map((s, i) => {
+    if (s.lit !== false) return false;
+    const tMs = dayStartMs + i * 5 * 60_000;
+    const pos = sunPosition(new Date(tMs).toISOString(), spot.lat, spot.lon, elevM);
+    const bin = azToBin(pos.azDeg);
+    return (
+      occluder[bin] === 'vegetation' &&
+      pos.elDegApparent > Math.max(0, terrainElArr?.[bin] ?? 0)
+    );
+  });
+}
+
+/**
  * Selects the appropriate active `HorizonMask` (`'on'` vs `'off'`) for a calendar date
  * in `spot.tz` using PEC default (May 20–Oct 20) or user leaf schedule override.
  */
@@ -409,6 +442,13 @@ export function buildSeasonViewModel(
     (dayMax.energyKWhM2.clear - dayMin.energyKWhM2.clear > 0.005 ||
       (dayMax.dliMol ?? 0) - (dayMin.dliMol ?? 0) > 0.05);
 
+  const daySeriesFiltered = computeDaySeriesFiltered(
+    spot,
+    representativeDate,
+    dayMask,
+    day.series,
+  );
+
   const seasonHasUncertainty = !coverage.hasEnoughPhotos || seasonRangeWidthH > 0.01;
   const dayHasUncertainty = dayRangeWidthH > 0.01 || day.series.some((s) => s.lit === null);
 
@@ -445,6 +485,7 @@ export function buildSeasonViewModel(
     effectiveSvfValue,
     effectiveSkyVisiblePct,
     hasLeafOffVegetationRange,
+    daySeriesFiltered,
     daySeasonalAdvice,
     ...(options.provenance ? { provenance: options.provenance } : {}),
     seasonHasUncertainty,

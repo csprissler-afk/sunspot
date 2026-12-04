@@ -14,12 +14,14 @@ import type {
   LeafMaskProvenanceCounts,
   MaskConflict,
   MaskProvenance,
+  SeasonalAdviceCluster,
   SeasonalPhotoAdvice,
   UnnarrowedBinInfo,
 } from './types';
 
 export const DEFAULT_MIN_OBSERVATION_CONFIDENCE = 0.5;
 export const DEFAULT_MAX_BIN_WIDTH_DEG = 5;
+export const MAX_AZ_CLUSTER_HOLE_DEG = 6;
 
 const MONTH_NAMES = [
   'January',
@@ -831,7 +833,7 @@ function formatMonthsPlain(
   return labels.join(', ');
 }
 
-function findLocalDayStartMs(dateStr: string, tz: string): number {
+export function findLocalDayStartMs(dateStr: string, tz: string): number {
   const approxMidnight = Date.parse(`${dateStr}T00:00:00Z`);
   if (!Number.isFinite(approxMidnight)) {
     throw new Error(`Invalid date "${dateStr}"; expected YYYY-MM-DD.`);
@@ -949,10 +951,387 @@ function buildOrderedSampleDatesAfter(currentDate: string): string[] {
   return dates;
 }
 
+type SunTrajectorySample = {
+  month: number;
+  minuteOfDay: number;
+  bin: number;
+  elDegApparent: number;
+};
+
+type ClusterSlotBucket = {
+  minuteOfDay: number;
+  label: string;
+  bins: Set<number>;
+  hits: number;
+};
+
+function circularMinuteDiff(aMin: number, bMin: number): number {
+  const d = Math.abs(((aMin - bMin) % 1440 + 1440) % 1440);
+  return Math.min(d, 1440 - d);
+}
+
+/**
+ * Clusters gap bins circularly on `[0, 359]` (wrapping 359 -> 0), merging across small
+ * azimuth holes `<= MAX_AZ_CLUSTER_HOLE_DEG` (6°) and splitting at real breaks.
+ */
+export function clusterGapBinsByAzimuth(
+  gaps: readonly UnnarrowedBinInfo[],
+  maxHoleDeg = MAX_AZ_CLUSTER_HOLE_DEG,
+): UnnarrowedBinInfo[][] {
+  if (gaps.length === 0) return [];
+  const sorted = [...gaps].sort((a, b) => a.azDeg - b.azDeg);
+  const n = sorted.length;
+  if (n === 1) return [sorted];
+
+  let bestIdx = 0;
+  let bestHole = -1;
+  for (let i = 0; i < n; i++) {
+    const nextIdx = (i + 1) % n;
+    const delta =
+      nextIdx === 0
+        ? sorted[0]!.azDeg + 360 - sorted[i]!.azDeg
+        : sorted[nextIdx]!.azDeg - sorted[i]!.azDeg;
+    const hole = delta - 1;
+    if (hole > bestHole) {
+      bestHole = hole;
+      bestIdx = i;
+    }
+  }
+
+  if (bestHole <= maxHoleDeg) {
+    return [sorted];
+  }
+
+  const clusters: UnnarrowedBinInfo[][] = [];
+  const start = (bestIdx + 1) % n;
+  let cur: UnnarrowedBinInfo[] = [sorted[start]!];
+  for (let offset = 1; offset < n; offset++) {
+    const prev = sorted[(start + offset - 1) % n]!;
+    const next = sorted[(start + offset) % n]!;
+    const delta = (next.azDeg - prev.azDeg + 360) % 360;
+    const hole = delta - 1;
+    if (hole <= maxHoleDeg) {
+      cur.push(next);
+    } else {
+      clusters.push(cur);
+      cur = [next];
+    }
+  }
+  clusters.push(cur);
+  return clusters;
+}
+
+function collectSampleTrajectory(
+  spot: Spot,
+  sampleDates: readonly string[],
+  stepMin: number,
+): SunTrajectorySample[] {
+  const samples: SunTrajectorySample[] = [];
+  const elevM = spot.elevM ?? 0;
+  for (const dateStr of sampleDates) {
+    const month = Number(dateStr.slice(5, 7));
+    const startMs = findLocalDayStartMs(dateStr, spot.tz);
+    for (let offsetMin = 0; offsetMin <= 25 * 60; offsetMin += stepMin) {
+      const tMs = startMs + offsetMin * 60_000;
+      const local = getLocalDateAndMinutes(tMs, spot.tz);
+      if (local.date !== dateStr) {
+        if (offsetMin > 0) break;
+        continue;
+      }
+      const pos = sunPosition(new Date(tMs).toISOString(), spot.lat, spot.lon, elevM);
+      if (pos.elDegApparent > 0) {
+        samples.push({
+          month,
+          minuteOfDay: local.minuteOfDay,
+          bin: azToBin(pos.azDeg),
+          elDegApparent: pos.elDegApparent,
+        });
+      }
+    }
+  }
+  return samples;
+}
+
+function splitContiguousMonthRuns(monthsInChronoOrder: readonly number[]): number[][] {
+  if (monthsInChronoOrder.length === 0) return [];
+  const runs: number[][] = [];
+  let cur: number[] = [monthsInChronoOrder[0]!];
+  for (let i = 1; i < monthsInChronoOrder.length; i++) {
+    const prev = cur[cur.length - 1]!;
+    const next = monthsInChronoOrder[i]!;
+    if ((prev % 12) + 1 === next) {
+      cur.push(next);
+    } else {
+      runs.push(cur);
+      cur = [next];
+    }
+  }
+  runs.push(cur);
+  return runs;
+}
+
+function buildCanonicalYearDatesForMonths(
+  months: readonly number[],
+  year: number,
+): string[] {
+  const dates: string[] = [];
+  for (const m of months) {
+    const mm = String(m).padStart(2, '0');
+    for (const d of [1, 11, 21]) {
+      dates.push(`${String(year).padStart(4, '0')}-${mm}-${String(d).padStart(2, '0')}`);
+    }
+  }
+  return dates;
+}
+
+function buildAdviceForCluster(
+  clusterBins: readonly UnnarrowedBinInfo[],
+  trajectory: readonly SunTrajectorySample[],
+  sampleDates: readonly string[],
+  spot: Spot,
+  currentYear: number,
+): {
+  cluster: SeasonalAdviceCluster;
+  totalHits: number;
+  earliestSampleIdx: number;
+} | null {
+  const clusterMap = new Map<number, UnnarrowedBinInfo>();
+  for (const b of clusterBins) {
+    clusterMap.set(b.azDeg, b);
+  }
+
+  let clusterHits = trajectory.filter((s) => {
+    const gap = clusterMap.get(s.bin);
+    return gap !== undefined && s.elDegApparent > gap.loDeg && s.elDegApparent <= gap.hiDeg;
+  });
+
+  // Fallback to 1-min resolution only if a tiny bin was missed at 5-min steps
+  if (clusterHits.length === 0) {
+    const fineTrajectory = collectSampleTrajectory(spot, sampleDates, 1);
+    clusterHits = fineTrajectory.filter((s) => {
+      const gap = clusterMap.get(s.bin);
+      return gap !== undefined && s.elDegApparent > gap.loDeg && s.elDegApparent <= gap.hiDeg;
+    });
+  }
+
+  if (clusterHits.length === 0) {
+    return null;
+  }
+
+  const monthOrder: number[] = [];
+  const hitsByMonth = new Map<number, SunTrajectorySample[]>();
+  for (const h of clusterHits) {
+    if (!hitsByMonth.has(h.month)) {
+      monthOrder.push(h.month);
+      hitsByMonth.set(h.month, [h]);
+    } else {
+      hitsByMonth.get(h.month)!.push(h);
+    }
+  }
+
+  // Intersect with currentYear samples for DST-boundary months (Mar/Nov) so advertised times hold across years
+  const dstMonthsToCheck = monthOrder.filter(
+    (m) =>
+      (m === 3 || m === 11) &&
+      sampleDates.some((d) => Number(d.slice(5, 7)) === m && Number(d.slice(0, 4)) !== currentYear),
+  );
+  const currentYearHitsByMonth = new Map<number, SunTrajectorySample[]>();
+  if (dstMonthsToCheck.length > 0) {
+    const cyDates = buildCanonicalYearDatesForMonths(dstMonthsToCheck, currentYear);
+    const cyTraj = collectSampleTrajectory(spot, cyDates, 5);
+    for (const s of cyTraj) {
+      const gap = clusterMap.get(s.bin);
+      if (gap !== undefined && s.elDegApparent > gap.loDeg && s.elDegApparent <= gap.hiDeg) {
+        const list = currentYearHitsByMonth.get(s.month);
+        if (list) list.push(s);
+        else currentYearHitsByMonth.set(s.month, [s]);
+      }
+    }
+  }
+
+  const slotsByMonth = new Map<number, Map<number, ClusterSlotBucket>>();
+  const allSlotMinutesSet = new Set<number>();
+
+  const collectWholeHourSlots = (
+    mHits: readonly SunTrajectorySample[],
+    cyHits: readonly SunTrajectorySample[] | undefined,
+    requireCy: boolean,
+    marginMin: number,
+    out: Map<number, ClusterSlotBucket>,
+  ) => {
+    for (let hr = 0; hr < 24; hr++) {
+      const slotMin = hr * 60;
+      const matched = mHits.filter((h) => circularMinuteDiff(h.minuteOfDay, slotMin) <= marginMin);
+      const cyOk =
+        !requireCy ||
+        (cyHits !== undefined &&
+          cyHits.some((h) => circularMinuteDiff(h.minuteOfDay, slotMin) <= marginMin));
+      if (matched.length > 0 && cyOk) {
+        out.set(slotMin, {
+          minuteOfDay: slotMin,
+          label: formatMinuteOfDay12Plain(slotMin),
+          bins: new Set<number>(matched.map((h) => h.bin)),
+          hits: matched.length,
+        });
+        allSlotMinutesSet.add(slotMin);
+      }
+    }
+  };
+
+  for (const month of monthOrder) {
+    const mHits = hitsByMonth.get(month)!;
+    const cyHits = currentYearHitsByMonth.get(month);
+    const requireCy = dstMonthsToCheck.includes(month);
+    const monthSlots = new Map<number, ClusterSlotBucket>();
+
+    // Prefer <= 12 min margin (within +/-15 min verification window) for robust hour selection
+    collectWholeHourSlots(mHits, cyHits, requireCy, 12, monthSlots);
+    if (monthSlots.size === 0) {
+      collectWholeHourSlots(mHits, cyHits, requireCy, 15, monthSlots);
+    }
+
+    // Fallback if a narrow bin is only hit strictly between whole hours (e.g. :20..:40)
+    if (monthSlots.size === 0) {
+      const sortedMins = mHits.map((h) => h.minuteOfDay).sort((a, b) => a - b);
+      const medianMin = sortedMins[Math.floor(sortedMins.length / 2)]!;
+      const matched = mHits.filter((h) => circularMinuteDiff(h.minuteOfDay, medianMin) <= 15);
+      const bins = new Set<number>(matched.map((h) => h.bin));
+      monthSlots.set(medianMin, {
+        minuteOfDay: medianMin,
+        label: formatMinuteOfDay12Plain(medianMin),
+        bins,
+        hits: matched.length,
+      });
+      allSlotMinutesSet.add(medianMin);
+    }
+
+    slotsByMonth.set(month, monthSlots);
+  }
+
+  const allSlots = Array.from(allSlotMinutesSet).sort((a, b) => a - b);
+  const earliestMonth = monthOrder[0]!;
+
+  type CandidateSelection = {
+    months: number[];
+    slots: number[];
+    distinctBinMonths: number;
+    totalHits: number;
+    score: number;
+  };
+
+  const evaluateCandidate = (run: number[], slots: number[]): CandidateSelection => {
+    let distinctBinMonths = 0;
+    let totalHits = 0;
+    for (const m of run) {
+      const mSlots = slotsByMonth.get(m)!;
+      const unionBins = new Set<number>();
+      for (const s of slots) {
+        const bucket = mSlots.get(s)!;
+        totalHits += bucket.hits;
+        for (const b of bucket.bins) unionBins.add(b);
+      }
+      distinctBinMonths += unionBins.size;
+    }
+    const coversEarliest = run[0] === earliestMonth;
+    const earliestBonus = coversEarliest && run.length >= 2 ? 150 : coversEarliest ? 25 : 0;
+    const score = distinctBinMonths * 100 + run.length * 20 + earliestBonus + totalHits;
+    return {
+      months: run,
+      slots,
+      distinctBinMonths,
+      totalHits,
+      score,
+    };
+  };
+
+  let bestSingle: CandidateSelection | null = null;
+  for (const s of allSlots) {
+    const validMonths = monthOrder.filter((m) => slotsByMonth.get(m)!.has(s));
+    for (const run of splitContiguousMonthRuns(validMonths)) {
+      const cand = evaluateCandidate(run, [s]);
+      if (!bestSingle || cand.score > bestSingle.score) {
+        bestSingle = cand;
+      }
+    }
+  }
+
+  let bestOverall = bestSingle;
+  if (bestSingle && allSlots.length >= 2) {
+    for (let i = 0; i < allSlots.length; i++) {
+      for (let j = i + 1; j < allSlots.length; j++) {
+        const s1 = allSlots[i]!;
+        const s2 = allSlots[j]!;
+        if (circularMinuteDiff(s1, s2) < 120) continue;
+        const jointMonths = monthOrder.filter(
+          (m) => slotsByMonth.get(m)!.has(s1) && slotsByMonth.get(m)!.has(s2),
+        );
+        for (const run of splitContiguousMonthRuns(jointMonths)) {
+          const cand = evaluateCandidate(run, [s1, s2]);
+          const addsSubstantialBins =
+            cand.distinctBinMonths >= Math.ceil(bestSingle.distinctBinMonths * 1.25) &&
+            cand.distinctBinMonths >= bestSingle.distinctBinMonths + 2;
+          if (addsSubstantialBins && cand.score > (bestOverall?.score ?? -1)) {
+            bestOverall = cand;
+          }
+        }
+      }
+    }
+  }
+
+  if (!bestOverall || bestOverall.months.length === 0 || bestOverall.slots.length === 0) {
+    return null;
+  }
+
+  const chosenSlots = [...bestOverall.slots].sort((a, b) => a - b);
+  const chosenMonths = bestOverall.months;
+  const firstMonth = chosenMonths[0]!;
+  const firstMonthName = MONTH_NAMES[firstMonth - 1] ?? null;
+  const earliestSampleIdx = sampleDates.findIndex(
+    (d) => Number(d.slice(5, 7)) === firstMonth,
+  );
+
+  const advertisedPairs: Array<{ month: number; minuteOfDay: number; label: string }> = [];
+  const times: string[] = [];
+  for (const s of chosenSlots) {
+    const label = formatMinuteOfDay12Plain(s);
+    if (!times.includes(label)) times.push(label);
+  }
+  for (const m of chosenMonths) {
+    for (const s of chosenSlots) {
+      advertisedPairs.push({
+        month: m,
+        minuteOfDay: s,
+        label: formatMinuteOfDay12Plain(s),
+      });
+    }
+  }
+
+  return {
+    cluster: {
+      azRangeDeg: [clusterBins[0]!.azDeg, clusterBins[clusterBins.length - 1]!.azDeg],
+      bins: clusterBins.map((b) => b.azDeg),
+      months: chosenMonths,
+      times,
+      firstMeasurableMonth: firstMonth,
+      firstMeasurableMonthName: firstMonthName,
+      advertisedPairs,
+    },
+    totalHits: clusterHits.length,
+    earliestSampleIdx: earliestSampleIdx >= 0 ? earliestSampleIdx : 999,
+  };
+}
+
+function formatClusterClausePlain(cluster: SeasonalAdviceCluster): string {
+  const monthsStr = formatMonthsPlain(cluster.months, cluster.firstMeasurableMonth);
+  const timesStr = formatTimeListPlain(cluster.times);
+  return `around ${monthsStr}, about ${timesStr} (can be measured from ${cluster.firstMeasurableMonthName ?? 'a sunnier month'})`;
+}
+
 /**
  * Computes seasonally-possible photo advice strictly via `/src/engine` (`sunPosition`, `azToBin`).
- * Verifies whether `currentDate` can actually reach any `(bin, lo < el <= hi)` gap, and maps
- * unreachable gaps to the actual calendar months, clock times, and first live-measurable month.
+ * Verifies whether `currentDate` can actually reach any `(bin, lo < el <= hi)` gap, clusters
+ * today-unreachable gaps by azimuth, and computes joint `(month, time)` pairs per cluster so
+ * no impossible month/time combination can ever be emitted.
  */
 export function computeSeasonalPhotoAdvice(
   spot: Spot,
@@ -971,6 +1350,7 @@ export function computeSeasonalPhotoAdvice(
       unreachableTimes: [],
       firstMeasurableMonth: null,
       firstMeasurableMonthName: null,
+      clusters: [],
       adviceText: '',
     };
   }
@@ -986,63 +1366,70 @@ export function computeSeasonalPhotoAdvice(
     ? pickRepresentativeTimesFromMinutes(todayHits.hitMinutes, 2)
     : [];
 
-  const unreachableGapMap = new Map<number, UnnarrowedBinInfo>();
+  const unreachableGaps: UnnarrowedBinInfo[] = [];
   for (const b of uncertainBins) {
     if (!todayHits.hitBins.has(b.azDeg)) {
-      unreachableGapMap.set(b.azDeg, b);
+      unreachableGaps.push(b);
     }
   }
-  const hasUnreachableTodayGaps = unreachableGapMap.size > 0;
+  const hasUnreachableTodayGaps = unreachableGaps.length > 0;
 
-  let unreachableMonths: number[] = [];
-  let unreachableTimes: string[] = [];
-  let firstMeasurableMonth: number | null = null;
-  let firstMeasurableMonthName: string | null = null;
+  let clusters: SeasonalAdviceCluster[] = [];
 
   if (hasUnreachableTodayGaps) {
     const sampleDates = buildOrderedSampleDatesAfter(resolvedCurrentDate);
-    const monthsSeen: number[] = [];
-    const minutesSeen: number[] = [];
+    const trajectory = collectSampleTrajectory(spot, sampleDates, 5);
+    const azClusters = clusterGapBinsByAzimuth(unreachableGaps, MAX_AZ_CLUSTER_HOLE_DEG);
 
-    for (const sampleDate of sampleDates) {
-      const hits = collectDayGapHits(spot, sampleDate, unreachableGapMap, 10);
-      if (hits.hitBins.size > 0) {
-        const month = Number(sampleDate.slice(5, 7));
-        if (firstMeasurableMonth === null) {
-          firstMeasurableMonth = month;
-          firstMeasurableMonthName = MONTH_NAMES[month - 1] ?? null;
-        }
-        if (!monthsSeen.includes(month)) {
-          monthsSeen.push(month);
-        }
-        for (const min of hits.hitMinutes) {
-          minutesSeen.push(min);
-        }
-      }
-    }
+    const currentYear = Number(resolvedCurrentDate.slice(0, 4)) || 2026;
+    const evaluated = azClusters
+      .map((bins) => buildAdviceForCluster(bins, trajectory, sampleDates, spot, currentYear))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
 
-    unreachableMonths = monthsSeen;
-    unreachableTimes = pickRepresentativeTimesFromMinutes(minutesSeen, 2);
+    // Rank by uncertain sun-path hits then bin count, keep at most 2, then order deterministically
+    const topTwo = [...evaluated]
+      .sort(
+        (a, b) =>
+          b.totalHits - a.totalHits ||
+          b.cluster.bins.length - a.cluster.bins.length ||
+          a.earliestSampleIdx - b.earliestSampleIdx ||
+          a.cluster.azRangeDeg[0] - b.cluster.azRangeDeg[0],
+      )
+      .slice(0, 2)
+      .sort(
+        (a, b) =>
+          a.earliestSampleIdx - b.earliestSampleIdx ||
+          a.cluster.azRangeDeg[0] - b.cluster.azRangeDeg[0],
+      );
+
+    clusters = topTwo.map((x) => x.cluster);
   }
+
+  const primary = clusters[0];
+  const unreachableMonths = primary?.months ?? [];
+  const unreachableTimes = primary?.times ?? [];
+  const firstMeasurableMonth = primary?.firstMeasurableMonth ?? null;
+  const firstMeasurableMonthName = primary?.firstMeasurableMonthName ?? null;
 
   let adviceText: string;
   if (canMeasureToday) {
     const todayPhrase = `Add a photo taken around ${formatTimeListPlain(todayTimes)} today.`;
-    if (
-      hasUnreachableTodayGaps &&
-      unreachableMonths.length > 0 &&
-      firstMeasurableMonthName
-    ) {
-      const monthsStr = formatMonthsPlain(unreachableMonths, firstMeasurableMonth);
-      const timesStr = formatTimeListPlain(unreachableTimes);
-      adviceText = `${todayPhrase} For other sun directions, add a photo from your album taken around ${monthsStr}, about ${timesStr} (can be measured from ${firstMeasurableMonthName}).`;
+    if (hasUnreachableTodayGaps && clusters.length > 0) {
+      const clauses = clusters.map((c) => formatClusterClausePlain(c));
+      const unreachablePart =
+        clauses.length === 1
+          ? `For other sun directions, add a photo from your album taken ${clauses[0]!}.`
+          : `For other sun directions, add a photo from your album taken ${clauses[0]!}, or one taken ${clauses[1]!}.`;
+      adviceText = `${todayPhrase} ${unreachablePart}`;
     } else {
       adviceText = todayPhrase;
     }
-  } else if (unreachableMonths.length > 0 && firstMeasurableMonthName) {
-    const monthsStr = formatMonthsPlain(unreachableMonths, firstMeasurableMonth);
-    const timesStr = formatTimeListPlain(unreachableTimes);
-    adviceText = `Add a photo from your album taken around ${monthsStr}, about ${timesStr} (can be measured from ${firstMeasurableMonthName}).`;
+  } else if (clusters.length > 0) {
+    const clauses = clusters.map((c) => formatClusterClausePlain(c));
+    adviceText =
+      clauses.length === 1
+        ? `Add a photo from your album taken ${clauses[0]!}.`
+        : `Add a photo from your album taken ${clauses[0]!}, or one taken ${clauses[1]!}.`;
   } else {
     adviceText =
       'Add a photo from your album taken when the sun is higher in the sky.';
@@ -1058,6 +1445,7 @@ export function computeSeasonalPhotoAdvice(
     unreachableTimes,
     firstMeasurableMonth,
     firstMeasurableMonthName,
+    clusters,
     adviceText,
   };
 }

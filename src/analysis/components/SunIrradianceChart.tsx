@@ -2,27 +2,39 @@ import type { DayResult } from '@contracts/types';
 
 export type SunIrradianceChartProps = {
   day: DayResult;
+  dayMin?: DayResult;
   dayMax?: DayResult;
+  daySeriesFiltered?: readonly boolean[];
   tzLabel: string;
 };
+
+type BandKind = 'lit' | 'shaded' | 'filtered' | 'uncertain';
 
 type SeriesPoint = {
   t: string;
   minOfDay: number;
   wM2: number;
+  highWM2: number;
+  lowWM2: number;
   lit: boolean | null;
+  bandKind: BandKind;
   isDaytime: boolean;
 };
 
 type BandRun = {
   startMin: number;
   endMin: number;
-  lit: boolean | null;
+  kind: BandKind;
 };
 
 type CurveSegment = {
   d: string;
   lit: boolean;
+};
+
+type FilteredCurveSegment = {
+  d: string;
+  kind: 'filtered-high' | 'filtered-low';
 };
 
 function parseHHMMToMinutes(t: string): number {
@@ -39,19 +51,19 @@ function buildBands(points: readonly SeriesPoint[]): BandRun[] {
   let cur: BandRun = {
     startMin: daytime[0]!.minOfDay,
     endMin: daytime[0]!.minOfDay + 5,
-    lit: daytime[0]!.lit,
+    kind: daytime[0]!.bandKind,
   };
 
   for (let i = 1; i < daytime.length; i++) {
     const p = daytime[i]!;
-    if (p.lit === cur.lit && p.minOfDay <= cur.endMin + 1) {
+    if (p.bandKind === cur.kind && p.minOfDay <= cur.endMin + 1) {
       cur.endMin = p.minOfDay + 5;
     } else {
       runs.push(cur);
       cur = {
         startMin: p.minOfDay,
         endMin: p.minOfDay + 5,
-        lit: p.lit,
+        kind: p.bandKind,
       };
     }
   }
@@ -63,23 +75,44 @@ function buildBands(points: readonly SeriesPoint[]): BandRun[] {
  * Accessible Okabe–Ito SVG irradiance chart (`W/m²` vs local clock time).
  * Plots the curve ONLY where `lit === true` or `lit === false`; `lit === null`
  * intervals show the hatched uncertain band alone with ZERO curve segments.
+ * Under leaf-off vegetation (`filtered`), draws both evergreen (`filtered-low`, dashed)
+ * and leafless (`filtered-high`, solid) curves across a distinct `Filtered` band.
  */
-export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartProps) {
+export function SunIrradianceChart({
+  day,
+  dayMin,
+  dayMax,
+  daySeriesFiltered,
+  tzLabel,
+}: SunIrradianceChartProps) {
   const points: SeriesPoint[] = day.series.map((s, i) => {
-    const maxSeriesWM2 = dayMax?.series[i]?.wM2;
-    const plotWM2 =
+    const highWM2 = dayMax?.series[i]?.wM2 ?? s.wM2;
+    const lowWM2 = dayMin?.series[i]?.wM2 ?? s.wM2;
+    const isFiltered = s.lit === false && Boolean(daySeriesFiltered?.[i]);
+    const bandKind: BandKind =
       s.lit === true
-        ? (maxSeriesWM2 ?? s.wM2)
-        : s.lit === false
+        ? 'lit'
+        : s.lit === null
+          ? 'uncertain'
+          : isFiltered
+            ? 'filtered'
+            : 'shaded';
+    const plotWM2 =
+      bandKind === 'lit' || bandKind === 'filtered'
+        ? highWM2
+        : bandKind === 'shaded'
           ? s.wM2
           : 0;
     const isDaytime =
-      s.lit === true || s.lit === null || s.wM2 > 0 || (maxSeriesWM2 ?? 0) > 0;
+      s.lit === true || s.lit === null || isFiltered || s.wM2 > 0 || highWM2 > 0;
     return {
       t: s.t,
       minOfDay: parseHHMMToMinutes(s.t),
       wM2: plotWM2,
+      highWM2,
+      lowWM2,
       lit: s.lit,
+      bandKind,
       isDaytime,
     };
   });
@@ -104,10 +137,10 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
       : 21 * 60;
   const xSpan = Math.max(120, maxX - minX);
 
-  const plottedKnown = activePoints.filter((p) => p.lit !== null);
+  const plottedKnown = activePoints.filter((p) => p.bandKind !== 'uncertain');
   const rawMaxY =
     plottedKnown.length > 0
-      ? plottedKnown.reduce((m, p) => (p.wM2 > m ? p.wM2 : m), 200)
+      ? plottedKnown.reduce((m, p) => Math.max(m, p.wM2, p.highWM2, p.lowWM2), 200)
       : 1000;
   const maxY = Math.ceil(rawMaxY / 200) * 200;
 
@@ -118,14 +151,32 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
 
   const bands = buildBands(points);
 
-  // Split curve strictly across known (`lit === true | false`) daytime points;
-  // break completely whenever `lit === null` or `!isDaytime`.
+  const buildPathD = (run: readonly SeriesPoint[], pickY: (pt: SeriesPoint) => number): string => {
+    if (run.length === 1) {
+      const only = run[0]!;
+      const x1 = toX(only.minOfDay).toFixed(1);
+      const x2 = toX(only.minOfDay + 3).toFixed(1);
+      const y = toY(pickY(only)).toFixed(1);
+      return `M ${x1} ${y} L ${x2} ${y}`;
+    }
+    return run
+      .map((pt, idx) => {
+        const cmd = idx === 0 ? 'M' : 'L';
+        return `${cmd} ${toX(pt.minOfDay).toFixed(1)} ${toY(pickY(pt)).toFixed(1)}`;
+      })
+      .join(' ');
+  };
+
+  // Split curve strictly across known ('lit' | 'shaded') vs 'filtered' vs 'uncertain';
+  // break completely whenever bandKind === 'uncertain' or !isDaytime.
   const curveSegments: CurveSegment[] = [];
+  const filteredSegments: FilteredCurveSegment[] = [];
   const visiblePoints = points.filter(
     (p) => p.minOfDay >= minX && p.minOfDay <= maxX,
   );
   let activeLit: boolean | null = null;
   let activeRun: SeriesPoint[] = [];
+  let filteredRun: SeriesPoint[] = [];
 
   const flushRun = () => {
     if (activeLit === null || activeRun.length === 0) {
@@ -133,40 +184,48 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
       activeLit = null;
       return;
     }
-    if (activeRun.length === 1) {
-      const only = activeRun[0]!;
-      const x1 = toX(only.minOfDay).toFixed(1);
-      const x2 = toX(only.minOfDay + 3).toFixed(1);
-      const y = toY(only.wM2).toFixed(1);
-      curveSegments.push({ d: `M ${x1} ${y} L ${x2} ${y}`, lit: activeLit });
-    } else {
-      const d = activeRun
-        .map((pt, idx) => {
-          const cmd = idx === 0 ? 'M' : 'L';
-          return `${cmd} ${toX(pt.minOfDay).toFixed(1)} ${toY(pt.wM2).toFixed(1)}`;
-        })
-        .join(' ');
-      curveSegments.push({ d, lit: activeLit });
-    }
+    curveSegments.push({ d: buildPathD(activeRun, (pt) => pt.wM2), lit: activeLit });
     activeRun = [];
     activeLit = null;
   };
 
+  const flushFilteredRun = () => {
+    if (filteredRun.length === 0) return;
+    filteredSegments.push({
+      d: buildPathD(filteredRun, (pt) => pt.highWM2),
+      kind: 'filtered-high',
+    });
+    filteredSegments.push({
+      d: buildPathD(filteredRun, (pt) => pt.lowWM2),
+      kind: 'filtered-low',
+    });
+    filteredRun = [];
+  };
+
   for (const p of visiblePoints) {
-    if (!p.isDaytime || p.lit === null) {
+    if (!p.isDaytime || p.bandKind === 'uncertain') {
       flushRun();
+      flushFilteredRun();
       continue;
     }
-    if (activeLit === null || activeLit === p.lit) {
-      activeLit = p.lit;
+    if (p.bandKind === 'filtered') {
+      flushRun();
+      filteredRun.push(p);
+      continue;
+    }
+    flushFilteredRun();
+    const isLit = p.bandKind === 'lit';
+    if (activeLit === null || activeLit === isLit) {
+      activeLit = isLit;
       activeRun.push(p);
     } else {
       flushRun();
-      activeLit = p.lit;
+      activeLit = isLit;
       activeRun.push(p);
     }
   }
   flushRun();
+  flushFilteredRun();
 
   const xTicks: number[] = [];
   const firstTickHr = Math.ceil(minX / 120) * 2;
@@ -175,10 +234,15 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
   }
   const yTicks = [0, Math.round(maxY / 2), maxY];
 
-  const hasUncertain = bands.some((b) => b.lit === null);
-  const svgAriaLabel =
-    curveSegments.length === 0
-      ? `Sun availability across ${day.date} in ${tzLabel}: needs more photos before sunlight strength can be plotted.`
+  const hasUncertain = bands.some((b) => b.kind === 'uncertain');
+  const hasFiltered = bands.some((b) => b.kind === 'filtered');
+  const hasAnyCurve = curveSegments.length > 0 || filteredSegments.length > 0;
+  const svgAriaLabel = !hasAnyCurve
+    ? `Sun availability across ${day.date} in ${tzLabel}: needs more photos before sunlight strength can be plotted.`
+    : hasFiltered
+      ? hasUncertain
+        ? `Sunlight strength across ${day.date} in ${tzLabel} for confirmed sun, shade, and light through bare branches (between evergreen and leafless).`
+        : `Sunlight strength across ${day.date} in ${tzLabel}, with light through bare branches: between evergreen and leafless, peaking at ${Math.round((dayMax ?? day).peakWM2)} watts per square meter.`
       : hasUncertain
         ? `Sunlight strength across ${day.date} in ${tzLabel} for confirmed sun and shade periods.`
         : `Sunlight strength across ${day.date} in ${tzLabel}, peaking at ${Math.round((dayMax ?? day).peakWM2)} watts per square meter.`;
@@ -216,6 +280,19 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
             <line x1="0" y1="4" x2="8" y2="4" stroke="#003E63" strokeWidth="1.2" strokeDasharray="2 2" />
           </pattern>
 
+          {/* -45-deg diagonal dashed crosshatch pattern for filtered bare-branch light */}
+          <pattern
+            id="sunspot-pat-filtered"
+            width="10"
+            height="10"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(-45)"
+          >
+            <rect width="10" height="10" fill="#009E73" fillOpacity="0.18" />
+            <line x1="0" y1="0" x2="0" y2="10" stroke="#004D38" strokeWidth="1.6" strokeDasharray="3 2" />
+            <line x1="0" y1="5" x2="10" y2="5" stroke="#004D38" strokeWidth="1.2" strokeDasharray="2 3" />
+          </pattern>
+
           {/* Vertical dashed stripe pattern for uncertain mask interval */}
           <pattern
             id="sunspot-pat-uncertain"
@@ -234,19 +311,29 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
           const x2 = Math.min(W - padR, toX(band.endMin));
           const bw = Math.max(2, x2 - x1);
           const fillPat =
-            band.lit === true
+            band.kind === 'lit'
               ? 'url(#sunspot-pat-sun)'
-              : band.lit === false
+              : band.kind === 'shaded'
                 ? 'url(#sunspot-pat-shade)'
-                : 'url(#sunspot-pat-uncertain)';
+                : band.kind === 'filtered'
+                  ? 'url(#sunspot-pat-filtered)'
+                  : 'url(#sunspot-pat-uncertain)';
           const topColor =
-            band.lit === true
+            band.kind === 'lit'
               ? '#E69F00'
-              : band.lit === false
+              : band.kind === 'shaded'
                 ? '#0072B2'
-                : '#56B4E9';
+                : band.kind === 'filtered'
+                  ? '#009E73'
+                  : '#56B4E9';
           const bandText =
-            band.lit === true ? '☀ Sun' : band.lit === false ? 'Shade' : '? Unsure';
+            band.kind === 'lit'
+              ? '☀ Sun'
+              : band.kind === 'shaded'
+                ? 'Shade'
+                : band.kind === 'filtered'
+                  ? '◐ Filtered'
+                  : '? Unsure';
 
           return (
             <g key={`band-${idx}`}>
@@ -256,7 +343,7 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
                 width={bw}
                 height={plotH}
                 fill={fillPat}
-                data-band-kind={band.lit === true ? 'lit' : band.lit === false ? 'shaded' : 'uncertain'}
+                data-band-kind={band.kind}
                 data-x-start={x1.toFixed(1)}
                 data-x-end={(x1 + bw).toFixed(1)}
               />
@@ -371,6 +458,21 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
           />
         ))}
 
+        {/* Filtered bare-branch range curves: deciduous high (solid 2.5px) & evergreen low (dashed 2px) */}
+        {filteredSegments.map((seg, i) => (
+          <path
+            key={`fseg-${i}`}
+            d={seg.d}
+            fill="none"
+            stroke="#000000"
+            strokeWidth={seg.kind === 'filtered-high' ? '2.5' : '2'}
+            strokeDasharray={seg.kind === 'filtered-low' ? '6 4' : undefined}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            data-segment-kind={seg.kind}
+          />
+        ))}
+
         {/* Axis captions (zero jargon) */}
         <text
           x={padL}
@@ -407,6 +509,14 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
           </svg>
           <span>☁ Shade</span>
         </span>
+        {hasFiltered && (
+          <span className="analysis-legend-item">
+            <svg width="20" height="14" aria-hidden="true">
+              <rect width="20" height="14" fill="url(#sunspot-pat-filtered)" stroke="#000000" strokeWidth="1.5" />
+            </svg>
+            <span>◐ Filtered (bare branches)</span>
+          </span>
+        )}
         <span className="analysis-legend-item">
           <svg width="20" height="14" aria-hidden="true">
             <rect width="20" height="14" fill="url(#sunspot-pat-uncertain)" stroke="#000000" strokeWidth="1.5" />
@@ -414,6 +524,11 @@ export function SunIrradianceChart({ day, dayMax, tzLabel }: SunIrradianceChartP
           <span>? Uncertain (needs photo — no curve)</span>
         </span>
       </div>
+      {hasFiltered && (
+        <p className="analysis-chart-caption">
+          Dashed line: evergreen trees · Solid line: leafless trees (light through bare branches: between evergreen and leafless).
+        </p>
+      )}
     </div>
   );
 }

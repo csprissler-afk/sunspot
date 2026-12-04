@@ -174,6 +174,16 @@ export type UnnarrowedBinInfo = {
   widthDeg: number;
 };
 
+export type SeasonalAdviceCluster = {
+  azRangeDeg: [number, number];
+  bins: number[];
+  months: number[];
+  times: string[];
+  firstMeasurableMonth: number | null;
+  firstMeasurableMonthName: string | null;
+  advertisedPairs: Array<{ month: number; minuteOfDay: number; label: string }>;
+};
+
 export type SeasonalPhotoAdvice = {
   currentDate: string;
   hasGaps: boolean;
@@ -184,6 +194,7 @@ export type SeasonalPhotoAdvice = {
   unreachableTimes: string[];
   firstMeasurableMonth: number | null;
   firstMeasurableMonthName: string | null;
+  clusters: SeasonalAdviceCluster[];
   adviceText: string;
 };
 
@@ -247,6 +258,7 @@ export type SeasonViewModel = {
   effectiveSvfValue: number;
   effectiveSkyVisiblePct: number;
   hasLeafOffVegetationRange: boolean;
+  daySeriesFiltered?: boolean[];
   daySeasonalAdvice: SeasonalPhotoAdvice;
   provenance?: MaskProvenance;
   seasonHasUncertainty: boolean;

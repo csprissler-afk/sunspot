@@ -156,6 +156,13 @@ function formatDayHeadline(viewModel: SeasonViewModel): string {
   return `${maxH.toFixed(1)} h direct sun`;
 }
 
+function formatTimeListSimple(times: readonly string[]): string {
+  if (times.length === 0) return 'midday';
+  if (times.length === 1) return times[0]!;
+  if (times.length === 2) return `${times[0]!} or ${times[1]!}`;
+  return `${times.slice(0, -1).join(', ')}, or ${times[times.length - 1]!}`;
+}
+
 function formatDayIntervalsPlain(
   viewModel: SeasonViewModel,
   tzLabel: string,
@@ -176,41 +183,45 @@ function formatDayIntervalsPlain(
       : 'No direct sun reaches the spot on this date.';
   }
   if (isDayTooUncertain) {
+    const clusters = daySeasonalAdvice.clusters ?? [];
     if (!daySeasonalAdvice.canMeasureToday) {
-      if (
-        daySeasonalAdvice.unreachableMonths.length > 0 &&
-        daySeasonalAdvice.firstMeasurableMonthName
-      ) {
-        const monthsStr = formatMonthsRangePlain(
-          daySeasonalAdvice.unreachableMonths,
-          daySeasonalAdvice.firstMeasurableMonth,
+      if (clusters.length > 0) {
+        const matchingClusters = clusters.filter(
+          (c) =>
+            c.months.length > 0 &&
+            c.firstMeasurableMonthName &&
+            doTimesMatchUncertainSeries(c.times, day.series),
         );
-        const timesList =
-          missingPhotoTimes.length > 0
-            ? missingPhotoTimes
-            : daySeasonalAdvice.unreachableTimes;
-        const timesStr =
-          timesList.length <= 1
-            ? timesList[0] ?? 'midday'
-            : timesList.length === 2
-              ? `${timesList[0]!} or ${timesList[1]!}`
-              : `${timesList.slice(0, -1).join(', ')}, or ${timesList[timesList.length - 1]!}`;
-        return `Add a photo taken from your album around ${monthsStr}, about ${timesStr} (can be measured from ${daySeasonalAdvice.firstMeasurableMonthName}).`;
+        if (matchingClusters.length > 0) {
+          const clauses = matchingClusters.slice(0, 2).map((c) => {
+            const monthsStr = formatMonthsRangePlain(c.months, c.firstMeasurableMonth);
+            const timesStr = formatTimeListSimple(c.times);
+            return `around ${monthsStr}, about ${timesStr} (can be measured from ${c.firstMeasurableMonthName})`;
+          });
+          return clauses.length === 1
+            ? `Add a photo taken from your album ${clauses[0]!}.`
+            : `Add a photo taken from your album ${clauses[0]!}, or one taken ${clauses[1]!}.`;
+        }
       }
       return `Add a photo taken from your album ${formatMissingTimesPlain(missingPhotoTimes)}.`;
     }
 
     if (doTimesMatchUncertainSeries(daySeasonalAdvice.todayTimes, day.series)) {
       const todayPart = `Add a photo taken ${formatMissingTimesPlain(daySeasonalAdvice.todayTimes)} today.`;
-      if (
-        daySeasonalAdvice.hasUnreachableTodayGaps &&
-        daySeasonalAdvice.firstMeasurableMonthName
-      ) {
-        const monthsStr = formatMonthsRangePlain(
-          daySeasonalAdvice.unreachableMonths,
-          daySeasonalAdvice.firstMeasurableMonth,
-        );
-        return `${todayPart} Other seasonal directions can be added from your album (${monthsStr}, measurable from ${daySeasonalAdvice.firstMeasurableMonthName}).`;
+      if (daySeasonalAdvice.hasUnreachableTodayGaps && clusters.length > 0) {
+        const parts = clusters
+          .filter((c) => c.months.length > 0 && c.firstMeasurableMonthName)
+          .slice(0, 2)
+          .map((c) => {
+            const monthsStr = formatMonthsRangePlain(c.months, c.firstMeasurableMonth);
+            if (doTimesMatchUncertainSeries(c.times, day.series)) {
+              return `${monthsStr}, about ${formatTimeListSimple(c.times)}, measurable from ${c.firstMeasurableMonthName}`;
+            }
+            return `${monthsStr}, measurable from ${c.firstMeasurableMonthName}`;
+          });
+        if (parts.length > 0) {
+          return `${todayPart} Other seasonal directions can be added from your album (${parts.join('; or ')}).`;
+        }
       }
       return todayPart;
     }
@@ -518,7 +529,13 @@ export function SunResultCard({
           </div>
         )}
 
-        <SunIrradianceChart day={day} dayMax={dayMax} tzLabel={tzLabel} />
+        <SunIrradianceChart
+          day={day}
+          dayMin={dayMin}
+          dayMax={dayMax}
+          daySeriesFiltered={viewModel.daySeriesFiltered}
+          tzLabel={tzLabel}
+        />
       </div>
 
       {/* Main action row */}

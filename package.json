@@ -20,6 +20,8 @@
     "@vitejs/plugin-basic-ssl": "^2.3.0",
     "@vitejs/plugin-react": "^4.7.0",
     "geotiff": "^3.0.5",
+    "hyparquet": "^1.34.1",
+    "hyparquet-compressors": "^1.1.3",
     "jpeg-js": "^0.4.4",
     "jsdom": "^29.1.1",
     "typescript": "^5.8.3",

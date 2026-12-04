@@ -233,6 +233,42 @@ export type SurfaceAnalysisResult = {
 
 export type GroundTruthSkyCondition = 'clear' | 'mostly-clear' | 'hazy';
 
+export type GroundTruthLightMeterReading = {
+  /** Local `HH:MM` when the light-meter reading was taken. */
+  time?: string;
+  /** Measurement unit label, e.g. `'lux'` (default `'lux'`). */
+  unit?: string;
+  /** Brightness reading in open unobstructed direct sun (`> 0`). */
+  openReading: number;
+  /** Brightness reading under bare deciduous canopy (`>= 0`). */
+  underCanopyReading: number;
+  /** Optional shaded-sensor diffuse reading (`>= 0`, strictly `< openReading`). */
+  ambientShadeReading?: number;
+};
+
+export type LightMeterCalibrationMethod =
+  | 'diffuse-subtracted'
+  | 'clear-sky-deconvolved'
+  | 'raw-ratio';
+
+export type LightMeterCalibrationResult = {
+  method: LightMeterCalibrationMethod;
+  unit: string;
+  time: string | null;
+  openReading: number;
+  underCanopyReading: number;
+  ambientShadeReading: number | null;
+  rawRatio: number;
+  tauBeamEst: number;
+  defaultTauBeam: number;
+  deltaVsDefault: number;
+  directBeamFracEst?: number;
+  clearSkyDniCosZWM2?: number;
+  clearSkyDhiWM2?: number;
+  effectiveDiffuseSvf?: number;
+  note: string;
+};
+
 /**
  * Clear-day observed transition record stored in gitignored `data/ground-truth.json`.
  * Supports two observed timestamps for each transition (arrival and departure).
@@ -255,6 +291,7 @@ export type GroundTruthEntry = {
     lastDappled?: string;
   };
   skyCondition: GroundTruthSkyCondition;
+  lightMeter?: GroundTruthLightMeterReading;
   notes?: string;
   loggedAtUtc?: string;
 };
@@ -295,6 +332,7 @@ export type GroundTruthComparison = {
   predictedIntervals: { start: string; end: string }[];
   arrival: TransitionComparison;
   departure: TransitionComparison;
+  lightMeterCalibration?: LightMeterCalibrationResult;
 };
 
 export type SunHorizonPlotSeries = {
@@ -331,6 +369,11 @@ export type SpotSevenDayRow = {
   latestLeave: string | null;
   directSunH: [number, number];
   clearEnergyKWhM2: number;
+  filteredArrive: string | null;
+  filteredLeave: string | null;
+  filteredHours: number;
+  clearEnergyRangeKWhM2: [number, number];
+  clearDliRangeMol: [number, number];
   statusLabel?: string;
 };
 

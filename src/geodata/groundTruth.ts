@@ -3,26 +3,59 @@ import type {
   HorizonMask,
   Spot,
 } from '../../contracts/types.ts';
-import { azToBin, evaluateDay, sunPosition } from '../engine/index.ts';
+import {
+  azToBin,
+  clearSky,
+  DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
+  DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+  effectiveSvf,
+  evaluateDay,
+  hasVegetationOccluder,
+  sunPosition,
+  type ClearSkyIrradiance,
+  type ClearSkySite,
+  type EvaluateDayOptions,
+} from '../engine/index.ts';
 import type {
   GroundTruthComparison,
   GroundTruthEntry,
+  GroundTruthLightMeterReading,
+  LightMeterCalibrationResult,
   SpotSevenDayRow,
   TransitionComparison,
   TransitionComparisonStatus,
 } from './types.ts';
 
+export type { LightMeterCalibrationResult };
+
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MS_PER_MIN = 60_000;
+const DEG2RAD = Math.PI / 180;
+const DLI_MOL_PER_KWH = 7.2;
 
-export type EngineDayRunner = (date: string, spot: Spot, mask: HorizonMask) => DayResult;
+export type EngineDayRunner = (
+  date: string,
+  spot: Spot,
+  mask: HorizonMask,
+  options?: EvaluateDayOptions,
+) => DayResult;
 export type EngineSunLocator = (
   utc: string,
   lat: number,
   lon: number,
   elevM?: number,
 ) => { azDeg: number; elDegApparent: number };
+export type EngineClearSkyLocator = (utc: string, site: ClearSkySite) => ClearSkyIrradiance;
+
+export type EstimateTauBeamContext = {
+  spot?: Spot;
+  date?: string;
+  mask?: HorizonMask;
+  leafOffDiffuseTransmittance?: number;
+  locateSun?: EngineSunLocator;
+  computeClearSky?: EngineClearSkyLocator;
+};
 
 function parseHhMmToMin(hhmm?: string): number | null {
   if (!hhmm) return null;
@@ -41,10 +74,164 @@ function buildMaskVariants(mask: HorizonMask): {
   maxSunMask: HorizonMask;
 } {
   const mid = mask.lo.map((loVal, idx) => 0.5 * (loVal + mask.hi[idx]!));
+  const extra = {
+    ...(mask.occluder ? { occluder: mask.occluder.slice() } : {}),
+    ...(mask.terrainElDeg ? { terrainElDeg: mask.terrainElDeg.slice() } : {}),
+  };
   return {
-    midMask: { ...mask, lo: mid, hi: mid.slice() },
-    minSunMask: { ...mask, lo: mask.hi.slice(), hi: mask.hi.slice() },
-    maxSunMask: { ...mask, lo: mask.lo.slice(), hi: mask.lo.slice() },
+    midMask: { ...mask, ...extra, lo: mid, hi: mid.slice() },
+    minSunMask: { ...mask, ...extra, lo: mask.hi.slice(), hi: mask.hi.slice() },
+    maxSunMask: { ...mask, ...extra, lo: mask.lo.slice(), hi: mask.lo.slice() },
+  };
+}
+
+function clamp01(x: number): number {
+  if (!Number.isFinite(x)) return 0;
+  return Math.max(0, Math.min(1, x));
+}
+
+/**
+ * Estimates leaf-off bare-branch beam transmittance `τ_beam` in `[0, 1]` from field
+ * light-meter measurements (open direct sun vs under bare canopy, with optional shaded-sensor
+ * diffuse subtraction or clear-sky Ineichen + effective-SVF diffuse deconvolution).
+ */
+export function estimateTauBeamFromLightMeter(
+  reading: GroundTruthLightMeterReading,
+  context: EstimateTauBeamContext = {},
+): LightMeterCalibrationResult {
+  const { openReading, underCanopyReading, ambientShadeReading } = reading;
+  if (typeof openReading !== 'number' || !Number.isFinite(openReading) || openReading <= 0) {
+    throw new Error(
+      `Invalid lightMeter.openReading=${String(openReading)}; expected finite number > 0.`,
+    );
+  }
+  if (
+    typeof underCanopyReading !== 'number' ||
+    !Number.isFinite(underCanopyReading) ||
+    underCanopyReading < 0
+  ) {
+    throw new Error(
+      `Invalid lightMeter.underCanopyReading=${String(underCanopyReading)}; expected finite number >= 0.`,
+    );
+  }
+  if (ambientShadeReading !== undefined) {
+    if (
+      typeof ambientShadeReading !== 'number' ||
+      !Number.isFinite(ambientShadeReading) ||
+      ambientShadeReading < 0
+    ) {
+      throw new Error(
+        `Invalid lightMeter.ambientShadeReading=${String(ambientShadeReading)}; expected finite number >= 0.`,
+      );
+    }
+    if (ambientShadeReading >= openReading) {
+      throw new Error(
+        `Invalid lightMeter.ambientShadeReading (${ambientShadeReading}) >= openReading (${openReading}); shaded diffuse reading must be strictly less than open direct-sun reading.`,
+      );
+    }
+  }
+
+  const timeNorm = reading.time?.trim() || undefined;
+  if (timeNorm !== undefined) {
+    parseHhMmToMin(timeNorm);
+  }
+
+  const unit = reading.unit?.trim() || 'lux';
+  const rawRatioVal = underCanopyReading / openReading;
+  const rawRatio = Number(rawRatioVal.toFixed(4));
+  const defaultTauBeam = DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE;
+
+  // 1. Diffuse-subtracted direct method (preferred when shaded-sensor reading is available)
+  if (ambientShadeReading !== undefined && ambientShadeReading >= 0 && openReading > ambientShadeReading) {
+    const rawTau = (underCanopyReading - ambientShadeReading) / (openReading - ambientShadeReading);
+    const tauBeamEst = Number(clamp01(rawTau).toFixed(4));
+    const deltaVsDefault = Number((tauBeamEst - defaultTauBeam).toFixed(3));
+    const directBeamFracEst = Number(
+      ((openReading - ambientShadeReading) / openReading).toFixed(4),
+    );
+    const clampedMsg =
+      rawTau < 0 ? ' (clamped up to 0)' : rawTau > 1 ? ' (clamped down to 1)' : '';
+    const note = `Diffuse-subtracted (${underCanopyReading} - ${ambientShadeReading}) / (${openReading} - ${ambientShadeReading}) ${unit} -> tau_beam=${tauBeamEst.toFixed(3)} (${deltaVsDefault >= 0 ? '+' : ''}${deltaVsDefault.toFixed(3)} vs ${defaultTauBeam.toFixed(2)})${clampedMsg}.`;
+    return {
+      method: 'diffuse-subtracted',
+      unit,
+      time: timeNorm ?? null,
+      openReading,
+      underCanopyReading,
+      ambientShadeReading,
+      rawRatio,
+      tauBeamEst,
+      defaultTauBeam,
+      deltaVsDefault,
+      directBeamFracEst,
+      note,
+    };
+  }
+
+  // 2. Clear-sky Ineichen + effectiveSvf diffuse deconvolution
+  const { spot, date, mask } = context;
+  if (spot && date && timeNorm && mask) {
+    const locateSun = context.locateSun ?? sunPosition;
+    const computeClearSky = context.computeClearSky ?? clearSky;
+    const utc = localDateTimeToUtcIso(date, timeNorm, spot.tz);
+    const pos = locateSun(utc, spot.lat, spot.lon, spot.elevM ?? 0);
+    if (pos.elDegApparent > 0) {
+      const irr = computeClearSky(utc, {
+        lat: spot.lat,
+        lon: spot.lon,
+        elevM: spot.elevM ?? 0,
+      });
+      const cosZ = Math.cos((90 - pos.elDegApparent) * DEG2RAD);
+      const directHorizWM2 = irr.dni * cosZ;
+      if (directHorizWM2 > 10) {
+        const effSvf = effectiveSvf(mask, {
+          leafOffDiffuseTransmittance: context.leafOffDiffuseTransmittance,
+        });
+        const openModelWM2 = directHorizWM2 + irr.dhi;
+        const rawTau = (rawRatioVal * openModelWM2 - effSvf * irr.dhi) / directHorizWM2;
+        const tauBeamEst = Number(clamp01(rawTau).toFixed(4));
+        const deltaVsDefault = Number((tauBeamEst - defaultTauBeam).toFixed(3));
+        const directBeamFracEst = Number((directHorizWM2 / openModelWM2).toFixed(4));
+        const clampedMsg =
+          rawTau < 0 ? ' (clamped up to 0)' : rawTau > 1 ? ' (clamped down to 1)' : '';
+        const note = `Clear-sky deconvolved at ${timeNorm} (DNI*cosZ=${directHorizWM2.toFixed(1)} W/m^2, DHI=${irr.dhi.toFixed(1)} W/m^2, effSVF=${effSvf.toFixed(3)}) -> tau_beam=${tauBeamEst.toFixed(3)} (${deltaVsDefault >= 0 ? '+' : ''}${deltaVsDefault.toFixed(3)} vs ${defaultTauBeam.toFixed(2)})${clampedMsg}.`;
+        return {
+          method: 'clear-sky-deconvolved',
+          unit,
+          time: timeNorm,
+          openReading,
+          underCanopyReading,
+          ambientShadeReading: null,
+          rawRatio,
+          tauBeamEst,
+          defaultTauBeam,
+          deltaVsDefault,
+          directBeamFracEst,
+          clearSkyDniCosZWM2: Number(directHorizWM2.toFixed(2)),
+          clearSkyDhiWM2: Number(irr.dhi.toFixed(2)),
+          effectiveDiffuseSvf: Number(effSvf.toFixed(4)),
+          note,
+        };
+      }
+    }
+  }
+
+  // 3. Raw ratio fallback
+  const tauBeamEst = Number(clamp01(rawRatioVal).toFixed(4));
+  const deltaVsDefault = Number((tauBeamEst - defaultTauBeam).toFixed(3));
+  const note = `Raw ratio ${underCanopyReading}/${openReading} ${unit} -> tau_beam=${tauBeamEst.toFixed(3)} (${deltaVsDefault >= 0 ? '+' : ''}${deltaVsDefault.toFixed(3)} vs ${defaultTauBeam.toFixed(2)}); no diffuse subtraction available.`;
+  return {
+    method: 'raw-ratio',
+    unit,
+    time: timeNorm ?? null,
+    openReading,
+    underCanopyReading,
+    ambientShadeReading: null,
+    rawRatio,
+    tauBeamEst,
+    defaultTauBeam,
+    deltaVsDefault,
+    note,
   };
 }
 
@@ -278,12 +465,22 @@ export function compareGroundTruthEntry(
     firstStart(maxSunDay),
   );
 
+  const lightMeterCalibration = entry.lightMeter
+    ? estimateTauBeamFromLightMeter(entry.lightMeter, {
+        spot,
+        date: entry.date,
+        mask,
+        locateSun,
+      })
+    : undefined;
+
   return {
     entry,
     predictedDay,
     predictedIntervals: predictedDay.intervals,
     arrival,
     departure,
+    ...(lightMeterCalibration ? { lightMeterCalibration } : {}),
   };
 }
 
@@ -349,6 +546,26 @@ export function formatGroundTruthReport(
       );
     }
   }
+
+  const calRows = comparisons.filter((c) => c.lightMeterCalibration !== undefined);
+  if (calRows.length > 0) {
+    lines.push(
+      '',
+      '## Light-Meter τ_beam Calibration',
+      '',
+      '| Spot | Date | Time | Method | Open | Canopy | Shade | Raw Ratio | τ_beam Est | Δ vs 0.40 | Note |',
+      '|---|---|---|---|---:|---:|---:|---:|---:|---:|---|',
+    );
+    for (const c of calRows) {
+      const m = c.lightMeterCalibration!;
+      const deltaStr = `${m.deltaVsDefault >= 0 ? '+' : ''}${m.deltaVsDefault.toFixed(3)}`;
+      const shadeStr =
+        m.ambientShadeReading !== null ? `${m.ambientShadeReading} ${m.unit}` : '—';
+      lines.push(
+        `| ${c.entry.spotId} | ${c.entry.date} | ${m.time ?? '—'} | ${m.method} | ${m.openReading} ${m.unit} | ${m.underCanopyReading} ${m.unit} | ${shadeStr} | ${m.rawRatio.toFixed(3)} | ${m.tauBeamEst.toFixed(3)} | ${deltaStr} | ${m.note} |`,
+      );
+    }
+  }
   return lines.join('\n');
 }
 
@@ -366,9 +583,83 @@ function addDaysYmd(ymd: string, deltaDays: number): string {
   return `${y}-${m}-${d}`;
 }
 
+function formatLocalStepHhMm(
+  startMs: number,
+  stepIndex: number,
+  minuteCount: number,
+  tz: string,
+): string {
+  if (stepIndex >= minuteCount) return '24:00';
+  const parts = getLocalWallParts(startMs + stepIndex * MS_PER_MIN, tz);
+  return `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
+}
+
+function computeFilteredDayWindow(
+  date: string,
+  spot: Spot,
+  midMask: HorizonMask,
+  locateSun: EngineSunLocator,
+): {
+  filteredArrive: string | null;
+  filteredLeave: string | null;
+  filteredHours: number;
+} {
+  if (midMask.leaf !== 'off' || !midMask.occluder || !hasVegetationOccluder(midMask)) {
+    return { filteredArrive: null, filteredLeave: null, filteredHours: 0 };
+  }
+
+  const startMs = Date.parse(localDateTimeToUtcIso(date, '00:00', spot.tz));
+  const endMs = Date.parse(localDateTimeToUtcIso(addDaysYmd(date, 1), '00:00', spot.tz));
+  const minuteCount = Math.round((endMs - startMs) / MS_PER_MIN);
+  const elevM = spot.elevM ?? 0;
+  const occluder = midMask.occluder;
+  const terrainElArr = midMask.terrainElDeg;
+
+  let filteredCount = 0;
+  let firstActiveStep: number | null = null;
+  let lastActiveEndStep: number | null = null;
+
+  for (let k = 0; k < minuteCount; k++) {
+    const pos = locateSun(
+      new Date(startMs + k * MS_PER_MIN).toISOString(),
+      spot.lat,
+      spot.lon,
+      elevM,
+    );
+    if (pos.elDegApparent <= 0) continue;
+
+    const bin = azToBin(pos.azDeg);
+    const midEl = midMask.lo[bin]!;
+    const terrainEl = Math.max(0, terrainElArr?.[bin] ?? 0);
+    const isClear = pos.elDegApparent > midEl;
+    const isFiltered =
+      occluder[bin] === 'vegetation' &&
+      pos.elDegApparent > terrainEl &&
+      pos.elDegApparent <= midEl;
+
+    if (isFiltered) {
+      filteredCount++;
+    }
+    if (isFiltered || isClear) {
+      if (firstActiveStep === null) firstActiveStep = k;
+      lastActiveEndStep = k + 1;
+    }
+  }
+
+  if (filteredCount === 0 || firstActiveStep === null || lastActiveEndStep === null) {
+    return { filteredArrive: null, filteredLeave: null, filteredHours: 0 };
+  }
+
+  return {
+    filteredArrive: formatLocalStepHhMm(startMs, firstActiveStep, minuteCount, spot.tz),
+    filteredLeave: formatLocalStepHhMm(startMs, lastActiveEndStep, minuteCount, spot.tz),
+    filteredHours: Number((filteredCount / 60).toFixed(2)),
+  };
+}
+
 /**
- * Computes predicted sun-arrive and sun-leave times across `days` consecutive local dates
- * starting on `startDateYmd` using `/src/engine` `evaluateDay`.
+ * Computes predicted clear-sun and leaf-off bare-branch filtered arrive/leave times across
+ * `days` consecutive local dates starting on `startDateYmd` using `/src/engine` `evaluateDay`.
  */
 export function computeSevenDayForecast(
   spot: Spot,
@@ -376,6 +667,7 @@ export function computeSevenDayForecast(
   startDateYmd: string,
   days = 7,
   runDay: EngineDayRunner = evaluateDay,
+  locateSun: EngineSunLocator = sunPosition,
 ): SpotSevenDayRow[] {
   const { midMask, minSunMask, maxSunMask } = buildMaskVariants(mask);
   const flatMask: HorizonMask = {
@@ -390,7 +682,15 @@ export function computeSevenDayForecast(
   for (let i = 0; i < days; i++) {
     const date = addDaysYmd(startDateYmd, i);
     const flatDay = runDay(date, spot, flatMask);
-    const midDay = runDay(date, spot, midMask);
+    const evergreenDay = runDay(date, spot, midMask, {
+      leafOffBeamTransmittance: 0,
+      leafOffDiffuseTransmittance: 0,
+    });
+    const deciduousDay = runDay(date, spot, midMask, {
+      leafOffBeamTransmittance: DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
+      leafOffDiffuseTransmittance: DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
+    });
+    const midDay = deciduousDay;
     const minDay = runDay(date, spot, minSunMask);
     const maxDay = runDay(date, spot, maxSunMask);
 
@@ -402,6 +702,16 @@ export function computeSevenDayForecast(
       (midDay.directSunH[0] === 0 && midDay.intervals.length === 0) ||
       maxH <= 0.01;
 
+    const evgEnergy = evergreenDay.energyKWhM2.clear;
+    const decEnergy = Math.max(evgEnergy, deciduousDay.energyKWhM2.clear);
+    const evgDli = evergreenDay.dliMol ?? evgEnergy * DLI_MOL_PER_KWH;
+    const decDli = Math.max(
+      evgDli,
+      deciduousDay.dliMol ?? deciduousDay.energyKWhM2.clear * DLI_MOL_PER_KWH,
+    );
+
+    const filtered = computeFilteredDayWindow(date, spot, midMask, locateSun);
+
     rows.push({
       date,
       sunriseToSunset: `${sr}–${ss}`,
@@ -411,6 +721,17 @@ export function computeSevenDayForecast(
       latestLeave: lastEnd(maxDay),
       directSunH: [minH, maxH],
       clearEnergyKWhM2: Number(midDay.energyKWhM2.clear.toFixed(2)),
+      filteredArrive: filtered.filteredArrive,
+      filteredLeave: filtered.filteredLeave,
+      filteredHours: filtered.filteredHours,
+      clearEnergyRangeKWhM2: [
+        Number(evgEnergy.toFixed(2)),
+        Number(decEnergy.toFixed(2)),
+      ],
+      clearDliRangeMol: [
+        Number(evgDli.toFixed(2)),
+        Number(decDli.toFixed(2)),
+      ],
       ...(hasZeroClearSun ? { statusLabel: ZERO_CLEAR_SUN_LABEL } : {}),
     });
   }

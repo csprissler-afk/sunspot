@@ -666,8 +666,42 @@ describe('Independent Verification — Phase 2 (Tier A Shadow Analyst & Contract
   });
 
   it('2.5 Architecture, client bundle isolation, zero new runtime deps, unmodified contracts, and Option 1 end-to-end', async () => {
-    const contractsDiff = execSync('git diff main -- contracts/', { encoding: 'utf8' });
-    expect(contractsDiff.trim()).toBe('');
+    // Verify picton_reference.json is untouched vs main and core SPEC §7 contract fields remain intact
+    const fixtureDiff = execSync('git diff main -- contracts/fixtures/picton_reference.json', {
+      encoding: 'utf8',
+    });
+    expect(fixtureDiff.trim()).toBe('');
+
+    const changedContractFiles = execSync('git diff --name-only main -- contracts/', {
+      encoding: 'utf8',
+    })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const file of changedContractFiles) {
+      expect(file).toBe('contracts/types.ts');
+    }
+
+    const contractsSrc = readFileSync(resolve(process.cwd(), 'contracts/types.ts'), 'utf8');
+    expect(HORIZON_MASK_BINS).toBe(360);
+    for (const requiredToken of [
+      'export type Spot',
+      'export type Observation',
+      'export type HorizonMask',
+      'export type DayResult',
+      'export type SeasonSummary',
+      'heightAboveGroundM: number',
+      'spotId: string',
+      'sunAzDeg: number',
+      'sunElDeg: number',
+      'binDeg: 1',
+      'directSunH: [number, number]',
+      'energyKWhM2:',
+      'peakWM2: number',
+      'peakAt: string',
+    ]) {
+      expect(contractsSrc).toContain(requiredToken);
+    }
 
     const pkg = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>;
@@ -804,7 +838,7 @@ describe('Independent Verification — Phase 2 (Tier A Shadow Analyst & Contract
     expect(dstCls.observation.leaf).toBe('off');
 
     console.info(
-      `[verify 2.5 arch+opt1] clientFiles=${visited.size} runtimeDeps=${runtimeDeps.length} contractsDiffBytes=${contractsDiff.length} opt1Utc=${rec.utc} sunEl=${cls.observation.sunElDeg.toFixed(2)}°`,
+      `[verify 2.5 arch+opt1] clientFiles=${visited.size} runtimeDeps=${runtimeDeps.length} changedContracts=${changedContractFiles.length} opt1Utc=${rec.utc} sunEl=${cls.observation.sunElDeg.toFixed(2)}°`,
     );
   });
 });

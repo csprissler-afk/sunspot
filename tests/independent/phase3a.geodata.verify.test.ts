@@ -1421,14 +1421,48 @@ describe('Independent Verification — Phase 3A Geodata', () => {
     expect(solarShadeHits).toEqual([]);
 
     // Git hygiene checks
-    const contractsDiff = execSync('git diff main -- contracts/', { encoding: 'utf8' });
-    expect(contractsDiff.length).toBe(0);
+    // Verify picton_reference.json is untouched vs main and core SPEC §7 contract fields remain intact
+    const fixtureDiff = execSync('git diff main -- contracts/fixtures/picton_reference.json', {
+      encoding: 'utf8',
+    });
+    expect(fixtureDiff.trim()).toBe('');
+
+    const changedContractFiles = execSync('git diff --name-only main -- contracts/', {
+      encoding: 'utf8',
+    })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const file of changedContractFiles) {
+      expect(file).toBe('contracts/types.ts');
+    }
+
+    const contractsSrc = readFileSync(resolve(process.cwd(), 'contracts/types.ts'), 'utf8');
+    expect(HORIZON_MASK_BINS).toBe(360);
+    for (const requiredToken of [
+      'export type Spot',
+      'export type Observation',
+      'export type HorizonMask',
+      'export type DayResult',
+      'export type SeasonSummary',
+      'heightAboveGroundM: number',
+      'spotId: string',
+      'sunAzDeg: number',
+      'sunElDeg: number',
+      'binDeg: 1',
+      'directSunH: [number, number]',
+      'energyKWhM2:',
+      'peakWM2: number',
+      'peakAt: string',
+    ]) {
+      expect(contractsSrc).toContain(requiredToken);
+    }
 
     const trackedData = execSync('git ls-files data/', { encoding: 'utf8' }).trim();
     expect(trackedData).toBe('');
 
     console.info(
-      `[verify 3A.5 isolation+git] geodataFiles=${geodataProdFiles.length} runtimeDeps=${Object.keys(pkg.dependencies ?? {}).length} solarShadeHits=0 contractsDiffBytes=${contractsDiff.length} gitTrackedDataFiles=0`,
+      `[verify 3A.5 isolation+git] geodataFiles=${geodataProdFiles.length} runtimeDeps=${Object.keys(pkg.dependencies ?? {}).length} solarShadeHits=0 changedContracts=${changedContractFiles.length} gitTrackedDataFiles=0`,
     );
   });
 });

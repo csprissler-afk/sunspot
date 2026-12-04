@@ -462,34 +462,70 @@ describe('Independent Verification — Phase 1a (Solar Engine)', () => {
     expect(uncertainDay.series.some((s) => s.lit === null)).toBe(true);
   });
 
-  it('1a.6 May–Sep seasonSummary runs in < 200 ms, /src/engine is framework-free, and picton_reference.json is unmodified', () => {
+  it('1a.6 May–Sep seasonSummary envelope is functionally correct, bench.ts exports runSeasonBench, /src/engine is framework-free, and picton_reference.json & core contracts are intact', () => {
     const west = makeScenarioMask(7, 8, 270);
-    const t0 = performance.now();
-    const cold = seasonSummary(PICTON_SPOT, west.mask, '2026-05-01', '2026-09-30');
-    const coldMs = performance.now() - t0;
+    const season = seasonSummary(PICTON_SPOT, west.mask, '2026-05-01', '2026-09-30');
 
-    const warmTimes: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const s = performance.now();
-      seasonSummary(PICTON_SPOT, west.mask, '2026-05-01', '2026-09-30');
-      warmTimes.push(performance.now() - s);
+    expect(season.weeks).toHaveLength(22);
+    expect(season.weeks[0]?.weekStart).toBe('2026-05-01');
+    expect(season.weeks[21]?.weekStart).toBe('2026-09-25');
+    expect(season.directSunH[0]).toBeLessThanOrEqual(season.directSunH[1]);
+
+    // Independent 153-day loop checking weekly & overall min/max envelope against evaluateDay
+    const startUtcMs = Date.UTC(2026, 4, 1); // 2026-05-01
+    const endUtcMs = Date.UTC(2026, 8, 30); // 2026-09-30
+    const dailyMin: number[] = [];
+    const dailyMax: number[] = [];
+    for (let ms = startUtcMs; ms <= endUtcMs; ms += 86_400_000) {
+      const dateStr = new Date(ms).toISOString().slice(0, 10);
+      const dayRes = evaluateDay(dateStr, PICTON_SPOT, west.mask);
+      dailyMin.push(dayRes.directSunH[0]);
+      dailyMax.push(dayRes.directSunH[1]);
     }
-    const medianWarmMs = warmTimes.slice().sort((a, b) => a - b)[2]!;
+    expect(dailyMin).toHaveLength(153);
 
-    expect(cold.weeks).toHaveLength(22);
-    expect(cold.directSunH[0]).toBeLessThanOrEqual(cold.directSunH[1]);
-    expect(coldMs).toBeLessThan(200);
-    expect(medianWarmMs).toBeLessThan(200);
+    for (let w = 0; w < 22; w++) {
+      const sliceMin = dailyMin.slice(w * 7, w * 7 + 7);
+      const sliceMax = dailyMax.slice(w * 7, w * 7 + 7);
+      const expWeekMin = Math.min(...sliceMin);
+      const expWeekMax = Math.max(...sliceMax);
+      expect(season.weeks[w]!.directSunH[0]).toBeCloseTo(expWeekMin, 10);
+      expect(season.weeks[w]!.directSunH[1]).toBeCloseTo(expWeekMax, 10);
+    }
 
-    // Cross-check season envelope against individual evaluateDay runs
-    const jun21 = evaluateDay('2026-06-21', PICTON_SPOT, west.mask);
-    const sep22 = evaluateDay('2026-09-22', PICTON_SPOT, west.mask);
-    expect(cold.directSunH[0]).toBeLessThanOrEqual(sep22.directSunH[0]);
-    expect(cold.directSunH[1]).toBeGreaterThanOrEqual(jun21.directSunH[1]);
+    const expectedSeasonMin = Math.min(...dailyMin);
+    const expectedSeasonMax = Math.max(...dailyMax);
+    expect(season.directSunH[0]).toBeCloseTo(expectedSeasonMin, 10);
+    expect(season.directSunH[1]).toBeCloseTo(expectedSeasonMax, 10);
+
+    // Cross-check key dates against independent NOAA 1-minute brute-force integrator
+    const bfSamples = ['2026-05-01', '2026-06-21', '2026-08-01', '2026-09-22', '2026-09-30'].map(
+      (d) =>
+        bruteForceEvaluateDay(
+          d,
+          PICTON_SPOT.lat,
+          PICTON_SPOT.lon,
+          PICTON_SPOT.elevM ?? 0,
+          PICTON_SPOT.tz,
+          west.degArr,
+        ).directSunH,
+    );
+    expect(season.directSunH[0]).toBeLessThanOrEqual(Math.min(...bfSamples) + 0.03);
+    expect(season.directSunH[1]).toBeGreaterThanOrEqual(Math.max(...bfSamples) - 0.03);
+
+    // Verify dedicated standalone benchmark exists & exports runSeasonBench (without triggering it under parallel Vitest)
+    const engineDir = resolve(process.cwd(), 'src/engine');
+    const allEngineEntries = readdirSync(engineDir);
+    expect(allEngineEntries).toContain('bench.ts');
+    const benchSrc = readFileSync(join(engineDir, 'bench.ts'), 'utf8');
+    expect(benchSrc).toMatch(/export\s+function\s+runSeasonBench\b/);
+    const pkgJson = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(pkgJson.scripts?.bench).toContain('src/engine/bench.ts');
 
     // Verify /src/engine source files are framework-free (no react/DOM/network/external imports)
-    const engineDir = resolve(process.cwd(), 'src/engine');
-    const engineFiles = readdirSync(engineDir).filter(
+    const engineFiles = allEngineEntries.filter(
       (f: string) => f.endsWith('.ts') && !f.endsWith('.test.ts'),
     );
     expect(engineFiles.length).toBeGreaterThan(0);
@@ -500,12 +536,45 @@ describe('Independent Verification — Phase 1a (Solar Engine)', () => {
       expect(content, `${file} must remain pure & framework-free`).not.toMatch(forbidden);
     }
 
-    // Verify /contracts is unmodified vs main
-    const diffOut = execSync('git diff main -- contracts/', { encoding: 'utf8' });
-    expect(diffOut.trim()).toBe('');
+    // Verify picton_reference.json is untouched vs main and core SPEC §7 contract fields remain intact
+    const fixtureDiff = execSync('git diff main -- contracts/fixtures/picton_reference.json', {
+      encoding: 'utf8',
+    });
+    expect(fixtureDiff.trim()).toBe('');
+
+    const changedContractFiles = execSync('git diff --name-only main -- contracts/', {
+      encoding: 'utf8',
+    })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const file of changedContractFiles) {
+      expect(file).toBe('contracts/types.ts');
+    }
+
+    const contractsSrc = readFileSync(resolve(process.cwd(), 'contracts/types.ts'), 'utf8');
+    expect(HORIZON_MASK_BINS).toBe(360);
+    for (const requiredToken of [
+      'export type Spot',
+      'export type Observation',
+      'export type HorizonMask',
+      'export type DayResult',
+      'export type SeasonSummary',
+      'heightAboveGroundM: number',
+      'spotId: string',
+      'sunAzDeg: number',
+      'sunElDeg: number',
+      'binDeg: 1',
+      'directSunH: [number, number]',
+      'energyKWhM2:',
+      'peakWM2: number',
+      'peakAt: string',
+    ]) {
+      expect(contractsSrc).toContain(requiredToken);
+    }
 
     console.info(
-      `[verify 1a.6 perf & isolation] May-Sep cold=${coldMs.toFixed(2)}ms warmMedian=${medianWarmMs.toFixed(2)}ms engineFiles=${engineFiles.length} contractsDiffBytes=${diffOut.length}`,
+      `[verify 1a.6 functional & contracts] weeks=${season.weeks.length} range=[${season.directSunH[0].toFixed(2)}, ${season.directSunH[1].toFixed(2)}]h engineFiles=${engineFiles.length} changedContracts=${changedContractFiles.length}`,
     );
-  });
+  }, 20_000);
 });

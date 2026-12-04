@@ -519,6 +519,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
       vm: ReturnType<typeof buildSeasonViewModel>,
       dateStr: string,
       leafMode: 'always-off' | 'pec-default',
+      lidarPriorLabel?: string,
     ) => {
       await act(async () => {
         root.render(
@@ -536,6 +537,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
             onAddMorePhotos: () => {},
             onAdjustSpotTap: () => {},
             onStartOver: () => {},
+            ...(lidarPriorLabel ? { lidarPriorLabel } : {}),
           }),
         );
       });
@@ -549,7 +551,7 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
       forceLeaf: 'off',
     });
     expect(decVegVm.daySeriesFiltered?.some(Boolean)).toBe(true);
-    await renderVm(decVegVm, '2026-12-21', 'always-off');
+    await renderVm(decVegVm, '2026-12-21', 'always-off', 'HRDEM 1 m (2022)');
 
     const vegSvg = container.querySelector<SVGSVGElement>('.analysis-day-panel svg')!;
     expect(vegSvg).not.toBeNull();
@@ -561,6 +563,33 @@ describe('Phase 2 SunSpotFlow 3-screen React UI', () => {
     expect(container.textContent).toContain(
       'light through bare branches: between evergreen and leafless',
     );
+
+    // Chart typography & mobile legibility: viewBox width, every <text> fontSize >= 14 and >= 12px at 300px, 12-hour X ticks
+    const viewBoxParts = (vegSvg.getAttribute('viewBox') ?? '')
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    const viewBoxWidth = viewBoxParts[2]!;
+    expect(viewBoxWidth).toBe(340);
+    const svgTexts = Array.from(vegSvg.querySelectorAll('text'));
+    expect(svgTexts.length).toBeGreaterThan(0);
+    for (const txt of svgTexts) {
+      const fs = Number(txt.getAttribute('font-size'));
+      expect(fs).toBeGreaterThanOrEqual(14);
+      expect(fs * (300 / viewBoxWidth)).toBeGreaterThanOrEqual(12);
+    }
+    const tickLabels = svgTexts
+      .map((t) => (t.textContent ?? '').trim())
+      .filter((s) => /\b\d{1,2}\s*(am|pm)\b/i.test(s));
+    expect(tickLabels.length).toBeGreaterThanOrEqual(3);
+    expect(vegSvg.textContent).not.toMatch(/\b(08:00|14:00|16:00)\b/);
+
+    // Details explicitly marks assumed constants as "estimated"
+    const detailsText = container.querySelector('details.analysis-details')?.textContent ?? '';
+    expect(detailsText).toContain('estimated using assumed 40% beam / 50% diffuse transmission');
+    expect(detailsText).toContain('Typical day and plant light (DLI) figures are estimated');
+    expect(detailsText).toContain('PEC default: May 20 – Oct 20, estimated');
+    expect(detailsText).toContain('Lidar tree/structure tags and bare-branch light are estimated');
 
     const filteredBands = vegSvg.querySelectorAll('rect[data-band-kind="filtered"]');
     expect(filteredBands.length).toBeGreaterThanOrEqual(1);

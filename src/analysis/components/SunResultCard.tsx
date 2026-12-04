@@ -575,7 +575,7 @@ export function SunResultCard({
             How much sky this spot can see: <strong>{viewModel.skyVisiblePct}%</strong>{' '}
             (opaque SVF {viewModel.svfValue.toFixed(3)}
             {showEffectiveSvf
-              ? `; leaf-off effective SVF ${viewModel.effectiveSvfValue.toFixed(3)}, ${viewModel.effectiveSkyVisiblePct}% with bare branches`
+              ? `; leaf-off effective SVF ${viewModel.effectiveSvfValue.toFixed(3)} (${viewModel.effectiveSkyVisiblePct}% with bare branches, estimated using assumed 40% beam / 50% diffuse transmission)`
               : ''}
             )
           </p>
@@ -592,7 +592,7 @@ export function SunResultCard({
               : ''}
           </p>
           <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.88rem' }}>
-            Plant light (DLI — Daily Light Integral): total usable light a plant gets in a day, in mol/m²/day (shade plants ~4–8, leafy greens ~10–14, fruiting crops like tomatoes ~18+).
+            Plant light (DLI — Daily Light Integral): total usable light a plant gets in a day, in mol/m²/day (shade plants ~4–8, leafy greens ~10–14, fruiting crops like tomatoes ~18+). Typical day and plant light (DLI) figures are estimated using regional monthly cloudiness and standard PAR conversion.
           </p>
           {viewModel.isDayTooUncertain && (
             <p style={{ margin: '0.25rem 0 0.5rem', fontSize: '0.88rem' }}>
@@ -635,6 +635,15 @@ export function SunResultCard({
             <p style={{ margin: '0.35rem 0 0', fontSize: '0.9rem' }}>
               Based on your photo observations ({analyzedPhotos.length} photo
               {analyzedPhotos.length === 1 ? '' : 's'}).
+            </p>
+          )}
+
+          {(lidarPriorLabel ||
+            (provenance &&
+              provenance.lidarOnlyBins + provenance.photoAndLidarBins + provenance.photoOverrideBins >
+                0)) && (
+            <p style={{ margin: '0.35rem 0 0', fontSize: '0.86rem' }}>
+              Lidar tree/structure tags and bare-branch light are estimated from Oct 2022 elevation data (0 m assumed growth/crown margin).
             </p>
           )}
 
@@ -683,7 +692,7 @@ export function SunResultCard({
         </div>
 
         <div className="analysis-details-section">
-          <strong>Tree leaves schedule (PEC default: May 20 – Oct 20)</strong>
+          <strong>Tree leaves schedule (PEC default: May 20 – Oct 20, estimated)</strong>
           <div className="analysis-actions" style={{ marginTop: '0.5rem' }}>
             {(
               [

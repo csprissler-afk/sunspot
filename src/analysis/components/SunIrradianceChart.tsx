@@ -43,6 +43,14 @@ function parseHHMMToMinutes(t: string): number {
   return hh! * 60 + mm!;
 }
 
+function formatHourTick12Plain(minOfDay: number): string {
+  const hr = ((Math.round(minOfDay / 60) % 24) + 24) % 24;
+  if (hr === 0) return '12 am';
+  if (hr < 12) return `${hr} am`;
+  if (hr === 12) return '12 pm';
+  return `${hr - 12} pm`;
+}
+
 function buildBands(points: readonly SeriesPoint[]): BandRun[] {
   const daytime = points.filter((p) => p.isDaytime);
   if (daytime.length === 0) return [];
@@ -117,12 +125,12 @@ export function SunIrradianceChart({
     };
   });
 
-  const W = 560;
-  const H = 220;
-  const padL = 48;
-  const padR = 16;
-  const padT = 26;
-  const padB = 34;
+  const W = 340;
+  const H = 230;
+  const padL = 44;
+  const padR = 14;
+  const padT = 30;
+  const padB = 46;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -227,9 +235,10 @@ export function SunIrradianceChart({
   flushRun();
   flushFilteredRun();
 
+  const stepHr = xSpan <= 10 * 60 ? 2 : xSpan <= 14 * 60 ? 3 : 4;
   const xTicks: number[] = [];
-  const firstTickHr = Math.ceil(minX / 120) * 2;
-  for (let hr = firstTickHr; hr * 60 <= maxX; hr += 2) {
+  const firstTickHr = Math.ceil(minX / (stepHr * 60)) * stepHr;
+  for (let hr = firstTickHr; hr * 60 <= maxX; hr += stepHr) {
     xTicks.push(hr * 60);
   }
   const yTicks = [0, Math.round(maxY / 2), maxY];
@@ -309,7 +318,7 @@ export function SunIrradianceChart({
         {bands.map((band, idx) => {
           const x1 = Math.max(padL, toX(band.startMin));
           const x2 = Math.min(W - padR, toX(band.endMin));
-          const bw = Math.max(2, x2 - x1);
+          const bw = Math.max(0.5, x2 - x1);
           const fillPat =
             band.kind === 'lit'
               ? 'url(#sunspot-pat-sun)'
@@ -355,12 +364,12 @@ export function SunIrradianceChart({
                 stroke={topColor}
                 strokeWidth="4"
               />
-              {bw >= 48 && (
+              {bw >= 62 && (
                 <text
                   x={x1 + bw / 2}
-                  y={padT - 7}
+                  y={padT - 8}
                   textAnchor="middle"
-                  fontSize="11"
+                  fontSize="15"
                   fontWeight="700"
                   fill="#000000"
                 >
@@ -385,10 +394,10 @@ export function SunIrradianceChart({
                 strokeWidth="1"
               />
               <text
-                x={padL - 6}
-                y={yy + 4}
+                x={padL - 5}
+                y={yy + 5}
                 textAnchor="end"
-                fontSize="11"
+                fontSize="15"
                 fontWeight="600"
                 fill="#000000"
               >
@@ -419,7 +428,8 @@ export function SunIrradianceChart({
         {/* X axis ticks */}
         {xTicks.map((xm) => {
           const xx = toX(xm);
-          const hh = String(Math.floor(xm / 60)).padStart(2, '0');
+          const anchor =
+            xx - padL < 18 ? 'start' : W - padR - xx < 18 ? 'end' : 'middle';
           return (
             <g key={`xt-${xm}`}>
               <line
@@ -432,13 +442,13 @@ export function SunIrradianceChart({
               />
               <text
                 x={xx}
-                y={padT + plotH + 18}
-                textAnchor="middle"
-                fontSize="11"
+                y={padT + plotH + 20}
+                textAnchor={anchor}
+                fontSize="15"
                 fontWeight="600"
                 fill="#000000"
               >
-                {`${hh}:00`}
+                {formatHourTick12Plain(xm)}
               </text>
             </g>
           );
@@ -475,9 +485,10 @@ export function SunIrradianceChart({
 
         {/* Axis captions (zero jargon) */}
         <text
-          x={padL}
-          y={13}
-          fontSize="11"
+          x={padL - 4}
+          y={15}
+          textAnchor="end"
+          fontSize="15"
           fontWeight="700"
           fill="#000000"
         >
@@ -485,9 +496,9 @@ export function SunIrradianceChart({
         </text>
         <text
           x={W - padR}
-          y={H - 4}
+          y={H - 5}
           textAnchor="end"
-          fontSize="11"
+          fontSize="15"
           fontWeight="600"
           fill="#000000"
         >

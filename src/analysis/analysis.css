@@ -458,3 +458,17 @@
   font-weight: 600;
   cursor: pointer;
 }
+
+@media (max-width: 480px) {
+  .analysis-card {
+    padding: 0.65rem;
+  }
+
+  .analysis-day-panel {
+    padding: 0.55rem;
+  }
+
+  .analysis-chart-wrap {
+    padding: 0.35rem;
+  }
+}

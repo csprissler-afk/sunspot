@@ -13,3 +13,5 @@ export { SpotGroupList } from './components/SpotGroupList';
 export { TimezoneConfirmPrompt } from './components/TimezoneConfirmPrompt';
 export { PhotoIntakeFlow } from './components/PhotoIntakeFlow';
 export { IntakePreviewApp } from './components/IntakePreviewApp';
+export { SkyScanCapture } from './components/SkyScanCapture';
+export * from './skyScan';

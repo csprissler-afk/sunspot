@@ -420,3 +420,152 @@
   font-weight: 600;
   color: #000000;
 }
+
+/* Tier C Sky Scan capture & Skyline Review Strip */
+.skyscan-root {
+  max-width: 100%;
+}
+
+.skyscan-viewfinder {
+  max-height: 360px;
+}
+
+.skyscan-reticle {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.skyscan-reticle-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 3px;
+  background: var(--color-sun, #e69f00);
+  box-shadow: 0 0 0 1px #000000;
+}
+
+.skyscan-reticle-tick {
+  width: 24px;
+  height: 24px;
+  border: 3px solid #000000;
+  outline: 2px solid var(--color-sun, #e69f00);
+  border-radius: 50%;
+}
+
+.skyscan-strip-card,
+.skyscan-control-box {
+  background: #ffffff;
+  border: 2px solid var(--color-shade, #0072b2);
+  border-radius: 10px;
+  padding: 0.75rem;
+  margin-bottom: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.skyscan-strip-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.skyscan-label {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: #000000;
+  margin: 0;
+}
+
+.skyscan-caption {
+  font-size: 0.8rem;
+  color: #000000;
+  margin: 0;
+}
+
+.skyscan-svg,
+.skyscan-coverage-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.skyscan-full-slider {
+  width: 100%;
+  min-height: 44px;
+}
+
+.skyscan-span-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.65rem;
+}
+
+.skyscan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.skyscan-input {
+  min-height: 44px;
+  min-width: 76px;
+  padding: 0.45rem 0.6rem;
+  border: 2px solid var(--color-shade, #0072b2);
+  border-radius: 8px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: #000000;
+  background: #ffffff;
+}
+
+.skyscan-tag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.6rem;
+}
+
+.skyscan-tag-vegetation {
+  background: var(--color-accent, #009e73);
+  color: #000000;
+  border-color: #000000;
+}
+
+.skyscan-tag-bare {
+  background: var(--color-sun, #e69f00);
+  color: #000000;
+  border-color: #000000;
+}
+
+.skyscan-tag-structure {
+  background: var(--color-shade, #0072b2);
+  color: #ffffff;
+  border-color: #000000;
+}
+
+.skyscan-tag-terrain {
+  background: var(--color-sky, #56b4e9);
+  color: #000000;
+  border-color: #000000;
+}
+
+.intake-btn-warn {
+  background: var(--color-warning, #d55e00);
+  color: #000000;
+  border-color: #000000;
+}
+
+.skyscan-status-note {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #000000;
+  margin: 0 0 0.75rem;
+}

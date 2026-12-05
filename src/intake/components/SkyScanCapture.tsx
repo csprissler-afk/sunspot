@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { OccluderKind } from '@contracts/types';
 import {
   describeHeadingPlain,
@@ -96,6 +96,8 @@ export function SkyScanCapture({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recordingRef = useRef(false);
+  const orientationAttachedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const [step, setStep] = useState<'capture' | 'review'>('capture');
   const [cameraError, setCameraError] = useState<string | undefined>(undefined);
@@ -120,6 +122,61 @@ export function SkyScanCapture({
   useEffect(() => {
     recordingRef.current = isRecording;
   }, [isRecording]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleOrientation = useCallback((event: Event) => {
+    const screenAngle =
+      typeof window !== 'undefined' && window.screen?.orientation
+        ? window.screen.orientation.angle
+        : 0;
+    const snap = extractCameraOrientationFromEvent(
+      event as unknown as DeviceOrientationEvent,
+      screenAngle,
+    );
+    if (!mountedRef.current) return;
+    setOrientation(snap);
+
+    if (
+      recordingRef.current &&
+      snap.headingDeg !== undefined &&
+      snap.devicePitchDeg !== undefined
+    ) {
+      const nextSample: SkyScanSample = {
+        headingDeg: snap.headingDeg,
+        pitchDeg: Math.max(0, Math.min(90, snap.devicePitchDeg)),
+        timestampMs: Date.now(),
+      };
+      setSamples((prev) => [...prev, nextSample]);
+    }
+  }, []);
+
+  const attachOrientationListeners = useCallback(() => {
+    if (typeof window === 'undefined' || orientationAttachedRef.current) return;
+    window.addEventListener('deviceorientationabsolute', handleOrientation);
+    window.addEventListener('deviceorientation', handleOrientation);
+    orientationAttachedRef.current = true;
+  }, [handleOrientation]);
+
+  const detachOrientationListeners = useCallback(() => {
+    if (typeof window === 'undefined' || !orientationAttachedRef.current) return;
+    window.removeEventListener('deviceorientationabsolute', handleOrientation);
+    window.removeEventListener('deviceorientation', handleOrientation);
+    orientationAttachedRef.current = false;
+  }, [handleOrientation]);
+
+  const requestAndAttachCompassFromGesture = useCallback(() => {
+    void requestCompassPermissionIfNeeded().then((granted) => {
+      if (granted && mountedRef.current) {
+        attachOrientationListeners();
+      }
+    });
+  }, [attachOrientationListeners]);
 
   useEffect(() => {
     if (step !== 'capture') return;
@@ -164,37 +221,18 @@ export function SkyScanCapture({
 
     void startCamera();
 
-    const handleOrientation = (event: Event) => {
-      const screenAngle =
-        typeof window !== 'undefined' && window.screen?.orientation
-          ? window.screen.orientation.angle
-          : 0;
-      const snap = extractCameraOrientationFromEvent(
-        event as unknown as DeviceOrientationEvent,
-        screenAngle,
-      );
-      if (!active) return;
-      setOrientation(snap);
-
-      if (
-        recordingRef.current &&
-        snap.headingDeg !== undefined &&
-        snap.devicePitchDeg !== undefined
-      ) {
-        const nextSample: SkyScanSample = {
-          headingDeg: snap.headingDeg,
-          pitchDeg: Math.max(0, Math.min(90, snap.devicePitchDeg)),
-          timestampMs: Date.now(),
-        };
-        setSamples((prev) => [...prev, nextSample]);
-      }
-    };
-
-    void requestCompassPermissionIfNeeded().then((granted) => {
-      if (!active || !granted || typeof window === 'undefined') return;
-      window.addEventListener('deviceorientationabsolute', handleOrientation);
-      window.addEventListener('deviceorientation', handleOrientation);
-    });
+    // Attach immediately when browser does not require an iOS 13+ user-gesture permission prompt.
+    const orientationCtor =
+      typeof window !== 'undefined'
+        ? (
+            window as unknown as {
+              DeviceOrientationEvent?: { requestPermission?: () => Promise<string> };
+            }
+          ).DeviceOrientationEvent
+        : undefined;
+    if (orientationCtor && typeof orientationCtor.requestPermission !== 'function') {
+      attachOrientationListeners();
+    }
 
     return () => {
       active = false;
@@ -202,12 +240,9 @@ export function SkyScanCapture({
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
       }
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('deviceorientationabsolute', handleOrientation);
-        window.removeEventListener('deviceorientation', handleOrientation);
-      }
+      detachOrientationListeners();
     };
-  }, [step]);
+  }, [step, attachOrientationListeners, detachOrientationListeners]);
 
   const captureUtc = useMemo(() => new Date().toISOString(), []);
 
@@ -252,10 +287,12 @@ export function SkyScanCapture({
   const headingLabel = describeHeadingPlain(displayHeading);
 
   const handleToggleSweep = () => {
+    requestAndAttachCompassFromGesture();
     setIsRecording((prev) => !prev);
   };
 
   const handleSunLock = () => {
+    requestAndAttachCompassFromGesture();
     const observedHeading = liveHeading ?? manualAzDeg;
     const tapUtc = new Date().toISOString();
     const nextLock: SunLockCalibration = {
@@ -334,7 +371,7 @@ export function SkyScanCapture({
           </div>
 
           <svg
-            viewBox="0 0 360 110"
+            viewBox="0 0 360 116"
             className="skyscan-svg"
             role="img"
             aria-label="360 degree skyline profile showing sun path and scanned obstacles"
@@ -399,18 +436,18 @@ export function SkyScanCapture({
             })}
             {/* Compass tick labels */}
             {[
-              { x: 6, label: 'N' },
+              { x: 8, label: 'N' },
               { x: 90, label: 'E' },
               { x: 180, label: 'S' },
               { x: 270, label: 'W' },
-              { x: 352, label: 'N' },
+              { x: 350, label: 'N' },
             ].map((tick, idx) => (
               <text
                 key={idx}
                 x={tick.x}
-                y={104}
+                y={109}
                 textAnchor="middle"
-                fontSize={12}
+                fontSize={15}
                 fontWeight={700}
                 fill="#000000"
               >
@@ -573,7 +610,7 @@ export function SkyScanCapture({
           <span className="skyscan-label">{result.totalMeasuredBins}° total</span>
         </div>
         <svg
-          viewBox="0 0 360 34"
+          viewBox="0 0 360 38"
           className="skyscan-coverage-svg"
           role="img"
           aria-label="360 degree scan coverage strip"
@@ -600,18 +637,18 @@ export function SkyScanCapture({
             ) : null,
           )}
           {[
-            { x: 6, label: 'N' },
+            { x: 8, label: 'N' },
             { x: 90, label: 'E' },
             { x: 180, label: 'S' },
             { x: 270, label: 'W' },
-            { x: 352, label: 'N' },
+            { x: 350, label: 'N' },
           ].map((tick, idx) => (
             <text
               key={idx}
               x={tick.x}
-              y={31}
+              y={34}
               textAnchor="middle"
-              fontSize={12}
+              fontSize={15}
               fontWeight={700}
               fill="#000000"
             >

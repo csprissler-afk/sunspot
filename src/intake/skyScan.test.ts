@@ -219,9 +219,15 @@ describe('Tier C SkyScanCapture React UI', () => {
     expect(container.textContent).not.toContain('44.0084');
     expect(container.textContent).not.toContain('-77.1406');
 
-    // Viewfinder reticle + coverage strip rendered
+    // Viewfinder reticle + coverage strip rendered with >= 15 SVG font-size labels
     expect(container.querySelector('.skyscan-reticle')).not.toBeNull();
-    expect(container.querySelector('.skyscan-coverage-svg')).not.toBeNull();
+    const covSvg = container.querySelector('.skyscan-coverage-svg');
+    expect(covSvg).not.toBeNull();
+    const covTexts = Array.from(covSvg!.querySelectorAll('text'));
+    expect(covTexts.length).toBe(5);
+    for (const t of covTexts) {
+      expect(Number(t.getAttribute('font-size'))).toBeGreaterThanOrEqual(15);
+    }
 
     // Start sweep and dispatch DeviceOrientationEvent samples
     const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -277,7 +283,13 @@ describe('Tier C SkyScanCapture React UI', () => {
     });
 
     expect(container.textContent).toContain('Tag your skyline');
-    expect(container.querySelector('.skyscan-svg')).not.toBeNull();
+    const reviewSvg = container.querySelector('.skyscan-svg');
+    expect(reviewSvg).not.toBeNull();
+    const reviewTexts = Array.from(reviewSvg!.querySelectorAll('text'));
+    expect(reviewTexts.length).toBe(5);
+    for (const t of reviewTexts) {
+      expect(Number(t.getAttribute('font-size'))).toBeGreaterThanOrEqual(15);
+    }
 
     // Adjust heading nudge slider
     const slider = container.querySelector<HTMLInputElement>('#skyscan-nudge-slider')!;
@@ -316,5 +328,91 @@ describe('Tier C SkyScanCapture React UI', () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it('defers iOS DeviceOrientationEvent.requestPermission() until user tap gesture (Start sweep / 1-tap Sun Lock)', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+      true;
+
+    const requestPermission = vi.fn().mockResolvedValue('granted');
+    const origCtor = (
+      window as unknown as { DeviceOrientationEvent?: unknown }
+    ).DeviceOrientationEvent;
+    Object.defineProperty(window, 'DeviceOrientationEvent', {
+      configurable: true,
+      writable: true,
+      value: { requestPermission },
+    });
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: undefined,
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          createElement(SkyScanCapture, {
+            spotId: 'ios-spot',
+            lat: PICTON_LAT,
+            lon: PICTON_LON,
+            onComplete: vi.fn(),
+            onCancel: vi.fn(),
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 15));
+      });
+
+      // Must NOT fire without a user gesture on mount
+      expect(requestPermission).not.toHaveBeenCalled();
+
+      // Clicking "Start sweep" triggers requestPermission inside user gesture and attaches listener
+      const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Start sweep'),
+      )!;
+      await act(async () => {
+        startBtn.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(requestPermission).toHaveBeenCalledTimes(1);
+
+      // Dispatch an orientation reading after permission is granted
+      await act(async () => {
+        const evt = new Event('deviceorientation') as Event & {
+          webkitCompassHeading: number;
+          beta: number;
+          gamma: number;
+        };
+        evt.webkitCompassHeading = 192;
+        evt.beta = 110;
+        evt.gamma = 0;
+        window.dispatchEvent(evt);
+      });
+      expect(container.textContent).toContain('Facing S · 180°');
+
+      // Clicking "1-tap Sun Lock" also invokes requestCompassPermissionIfNeeded safely
+      const sunLockBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('1-tap Sun Lock'),
+      )!;
+      await act(async () => {
+        sunLockBtn.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(requestPermission).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('Locked to the sun');
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      Object.defineProperty(window, 'DeviceOrientationEvent', {
+        configurable: true,
+        writable: true,
+        value: origCtor,
+      });
+    }
   });
 });

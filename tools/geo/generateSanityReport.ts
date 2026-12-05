@@ -21,6 +21,7 @@ import type {
 import {
   REPORTS_DIR,
   loadTestSpots,
+  readBuildingFootprints,
   readSurfaceClip,
 } from './io.ts';
 
@@ -75,8 +76,9 @@ function summarizeCardinals(bins: SurfaceAnalysisResult['bins']): string {
     .join(' | ');
 }
 
-function countOccluders(
+function countOccludersBy(
   bins: SurfaceAnalysisResult['bins'],
+  pick: (bin: SurfaceAnalysisResult['bins'][number]) => OccluderKind,
 ): Record<OccluderKind, number> {
   const counts: Record<OccluderKind, number> = {
     terrain: 0,
@@ -85,9 +87,64 @@ function countOccluders(
     unknown: 0,
   };
   for (const b of bins) {
-    counts[b.occluder] = counts[b.occluder] + 1;
+    counts[pick(b)] = counts[pick(b)] + 1;
   }
   return counts;
+}
+
+function formatOccluderSummary(counts: Record<OccluderKind, number>): string {
+  return `vegetation ${counts.vegetation} | structure ${counts.structure} | terrain ${counts.terrain} | unknown ${counts.unknown}`;
+}
+
+function renderForecastTableLines(
+  heading: string,
+  rows: readonly SpotSevenDayRow[],
+): string[] {
+  const lines: string[] = [
+    `### ${heading}`,
+    '| Date | Sunrise–Sunset | Clear Sun Arrives (band) | Clear Sun Leaves (band) | Direct Sun [min, max] h | Filtered Bare-Branch | Filtered h | Clear Energy [Evg, Dec] kWh/m² | Clear DLI [Evg, Dec] mol/m²/d | Status |',
+    '|---|---|---|---|---|---:|---:|---:|---:|---|',
+  ];
+  for (const row of rows) {
+    const arr =
+      row.predictedArrive && row.earliestArrive
+        ? `${row.predictedArrive} (from ${row.earliestArrive})`
+        : (row.predictedArrive ?? 'no clear-sun hours');
+    const lve =
+      row.predictedLeave && row.latestLeave
+        ? `${row.predictedLeave} (to ${row.latestLeave})`
+        : (row.predictedLeave ?? 'no clear-sun hours');
+    const filtWindow =
+      row.filteredArrive && row.filteredLeave
+        ? `${row.filteredArrive}–${row.filteredLeave}`
+        : 'none';
+    const energyRange = `${row.clearEnergyRangeKWhM2[0].toFixed(2)}–${row.clearEnergyRangeKWhM2[1].toFixed(2)}`;
+    const dliRange = `${row.clearDliRangeMol[0].toFixed(2)}–${row.clearDliRangeMol[1].toFixed(2)}`;
+    const statusCell =
+      row.statusLabel && row.filteredHours > 0
+        ? `${row.statusLabel}; ${row.filteredHours.toFixed(2)} h bare-branch filtered`
+        : (row.statusLabel ?? 'ok');
+    lines.push(
+      `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${filtWindow} | ${row.filteredHours.toFixed(2)} h | ${energyRange} | ${dliRange} | ${statusCell} |`,
+    );
+  }
+  lines.push('');
+  return lines;
+}
+
+function cleanupStalePerSpotFiles(
+  reportsDir: string,
+  activeSpotIds: ReadonlySet<string>,
+): void {
+  const perSpotSuffixes = ['.horizon.svg', '.canopy-hist.svg', '.mask.json'];
+  for (const fname of fs.readdirSync(reportsDir)) {
+    const suffix = perSpotSuffixes.find((ext) => fname.endsWith(ext));
+    if (!suffix) continue;
+    const spotIdPrefix = fname.slice(0, -suffix.length);
+    if (!activeSpotIds.has(spotIdPrefix)) {
+      fs.unlinkSync(path.join(reportsDir, fname));
+    }
+  }
 }
 
 export type StoredSpotMaskReport = {
@@ -105,11 +162,18 @@ export type StoredSpotMaskReport = {
   terrainMask: SurfaceAnalysisResult['terrainMask'];
   dsmLocalMask: SurfaceAnalysisResult['dsmLocalMask'];
   occluderCounts: Record<OccluderKind, number>;
+  diagnosticOccluderCounts: Record<OccluderKind, number>;
+  buildingFootprints: {
+    source: string;
+    count: number;
+    bufferM: number;
+  };
   observations: SurfaceAnalysisResult['observations'];
   canopySummary: SurfaceAnalysisResult['canopySummary'];
   assumptions: SurfaceAnalysisResult['assumptions'];
   bins: SurfaceAnalysisResult['bins'];
   sevenDayForecast: SpotSevenDayRow[];
+  summerSolsticeForecast: SpotSevenDayRow[];
   generatedAtUtc: string;
 };
 
@@ -121,11 +185,16 @@ async function main(): Promise<void> {
   const dtm1m = readSurfaceClip('dtm_1m');
   const dsm2m = readSurfaceClip('dsm_2m');
   const dtm2m = readSurfaceClip('dtm_2m');
+  const buildings = readBuildingFootprints();
 
   const spots = loadTestSpots();
   fs.mkdirSync(REPORTS_DIR, { recursive: true });
+  cleanupStalePerSpotFiles(REPORTS_DIR, new Set(spots.map((s) => s.id)));
 
-  const canopyMapSvg = geodata.renderCanopyMapSvg(dsm1m, dtm1m, spots);
+  const canopyMapSvg = geodata.renderCanopyMapSvg(dsm1m, dtm1m, spots, {
+    buildingFootprints: buildings?.footprints,
+    buildingBufferM: 1.0,
+  });
   fs.writeFileSync(
     path.join(REPORTS_DIR, 'canopy-map-40m.svg'),
     canopyMapSvg,
@@ -135,14 +204,18 @@ async function main(): Promise<void> {
   const startDate = parseStartDate(spots[0]!.tz);
   const days = parseDays(7);
   const year = startDate.slice(0, 4);
+  const solsticeDate = `${year}-06-21`;
+  const footprintSourceLabel = buildings?.source ?? 'none';
+  const footprintCount = buildings?.footprints.length ?? 0;
   const mdLines: string[] = [
     '# SunSpot Phase 3 — Geodata Sanity Report (Anonymized)',
     '',
     `- **Generated (UTC):** ${new Date().toISOString()}`,
     '- **Zone 1 (0–100 m):** 1 m HRDEM DSM + 1 m HRDEM DTM (`z_ground` = 3×3 DTM mean, default `hEyeM = 0.4 m`, `d < 3.0 m` DSM requires canopy `≥ 1.5 m`)',
     '- **Zone 2 (100 m–2 km):** 2 m HRDEM mosaic DSM (combined) + 2 m mosaic DTM (`d >= 3.0 m`, separate terrain-only mask)',
+    `- **Occluder classifier:** Authoritative building footprints (\`${footprintSourceLabel}\`, ${footprintCount} polygons, +1.0 m buffer → \`structure\`; raised non-footprint obstacles → \`vegetation\`; bare earth → \`terrain\`), plus legacy 3×3 DSM roughness retained as \`diagnosticRoughnessOccluder\``,
     '- **Leaf state on raw lidar observations:** `leaf: "unknown"` (2022-10-01..24 campaign window spans autumn transition without swath-level dates)',
-    '- **Canopy overview map:** `canopy-map-40m.svg` (40×40 m 1 m `DSM − DTM`, 5 m GPS rings, snap indicators)',
+    '- **Canopy overview map:** `canopy-map-40m.svg` (40×40 m 1 m `DSM − DTM`, building footprints + 1 m buffer, 5 m GPS rings, snap indicators)',
     '- **Privacy:** Exact coordinates redacted; spots identified strictly by ID/label.',
     '',
   ];
@@ -156,6 +229,9 @@ async function main(): Promise<void> {
       radiusM: 100,
       terrainRadiusM: 2000,
       datasetId: 'NRCAN-FHIMP-Quinte-2022-1m+8_2-mosaic-2m',
+      buildingFootprints: buildings?.footprints,
+      buildingBufferM: 1.0,
+      buildingFootprintsSource: buildings?.source ?? 'none',
     });
 
     const snapRaw = geodata.findNearestLowCanopySpot(spot, dsm1m, dtm1m, {
@@ -189,11 +265,19 @@ async function main(): Promise<void> {
       engine.evaluateDay,
       engine.sunPosition,
     );
+    const summerSolsticeForecast = geodata.computeSevenDayForecast(
+      spotWithElev,
+      analysis.leafOnMask,
+      solsticeDate,
+      1,
+      engine.evaluateDay,
+      engine.sunPosition,
+    );
 
     const sunPaths = geodata.buildSunPathSeries(
       spotWithElev,
       [
-        { label: 'Jun 21', date: `${year}-06-21` },
+        { label: 'Jun 21', date: solsticeDate },
         { label: 'Sep 22', date: `${year}-09-22` },
         { label: 'Dec 21', date: `${year}-12-21` },
       ],
@@ -217,7 +301,16 @@ async function main(): Promise<void> {
       'utf8',
     );
 
-    const occluderCounts = countOccluders(analysis.bins);
+    const occluderCounts = countOccludersBy(analysis.bins, (b) => b.occluder);
+    const diagnosticOccluderCounts = countOccludersBy(
+      analysis.bins,
+      (b) => b.diagnosticRoughnessOccluder,
+    );
+    const buildingFootprintsMeta = {
+      source: analysis.assumptions.buildingFootprintsSource,
+      count: analysis.assumptions.buildingFootprintCount,
+      bufferM: analysis.assumptions.buildingBufferM,
+    };
     const stored: StoredSpotMaskReport = {
       spotId: spot.id,
       spotLabel: spot.label,
@@ -233,11 +326,14 @@ async function main(): Promise<void> {
       terrainMask: analysis.terrainMask,
       dsmLocalMask: analysis.dsmLocalMask,
       occluderCounts,
+      diagnosticOccluderCounts,
+      buildingFootprints: buildingFootprintsMeta,
       observations: analysis.observations,
       canopySummary: analysis.canopySummary,
       assumptions: analysis.assumptions,
       bins: analysis.bins,
       sevenDayForecast: forecast,
+      summerSolsticeForecast,
       generatedAtUtc: new Date().toISOString(),
     };
     fs.writeFileSync(
@@ -265,39 +361,21 @@ async function main(): Promise<void> {
       `- **Spot canopy & corridor:** ${corridorSnap.canopyBeforeM.toFixed(2)} m at spot | **<1.5 m cells within 5 m:** ${corridorSnap.lowCellsWithin5m} | **Nearest low corridor:** ${corridorDesc}`,
       `- **100 m Canopy (DSM − DTM):** median ${analysis.canopySummary.medianM.toFixed(1)} m, P90 ${analysis.canopySummary.p90M.toFixed(1)} m, max ${analysis.canopySummary.maxM.toFixed(1)} m, woody (≥1.5 m) ${analysis.canopySummary.woodyFractionPct.toFixed(0)}%`,
       `- **Horizon peaks:** Combined ${combinedPeak.toFixed(1)}° | Terrain-only (DTM 3 m–2 km) ${terrainPeak.toFixed(1)}° | Zone 2 (2 m mosaic DSM) dominant bins: ${farDsmDominantBins}/360`,
-      `- **Occluders (360°):** vegetation ${occluderCounts.vegetation} | structure ${occluderCounts.structure} | terrain ${occluderCounts.terrain} | unknown ${occluderCounts.unknown}`,
+      `- **Building footprints:** source \`${buildingFootprintsMeta.source}\` (${buildingFootprintsMeta.count} footprints, +${buildingFootprintsMeta.bufferM.toFixed(1)} m buffer)`,
+      `- **Occluders AFTER (footprints, 360°):** ${formatOccluderSummary(occluderCounts)}`,
+      `- **Occluders BEFORE (3×3 roughness diagnostic, 360°):** ${formatOccluderSummary(diagnosticOccluderCounts)}`,
       `- **Cardinals (max combined vs terrain):** ${summarizeCardinals(analysis.bins)}`,
       `- **Plots:** \`canopy-map-40m.svg\`, \`${spot.id}.canopy-hist.svg\`, \`${spot.id}.horizon.svg\``,
       '',
-      `### Forecast (${days} day${days === 1 ? '' : 's'} from ${startDate}, ${spot.tz}, leaf-off prior)`,
-      '| Date | Sunrise–Sunset | Clear Sun Arrives (band) | Clear Sun Leaves (band) | Direct Sun [min, max] h | Filtered Bare-Branch | Filtered h | Clear Energy [Evg, Dec] kWh/m² | Clear DLI [Evg, Dec] mol/m²/d | Status |',
-      '|---|---|---|---|---|---:|---:|---:|---:|---|',
+      ...renderForecastTableLines(
+        `Forecast (${days} day${days === 1 ? '' : 's'} from ${startDate}, ${spot.tz}, leaf-off prior)`,
+        forecast,
+      ),
+      ...renderForecastTableLines(
+        `Summer Solstice Baseline (${solsticeDate}, ${spot.tz}, leaf-on prior)`,
+        summerSolsticeForecast,
+      ),
     );
-
-    for (const row of forecast) {
-      const arr =
-        row.predictedArrive && row.earliestArrive
-          ? `${row.predictedArrive} (from ${row.earliestArrive})`
-          : (row.predictedArrive ?? 'no clear-sun hours');
-      const lve =
-        row.predictedLeave && row.latestLeave
-          ? `${row.predictedLeave} (to ${row.latestLeave})`
-          : (row.predictedLeave ?? 'no clear-sun hours');
-      const filtWindow =
-        row.filteredArrive && row.filteredLeave
-          ? `${row.filteredArrive}–${row.filteredLeave}`
-          : 'none';
-      const energyRange = `${row.clearEnergyRangeKWhM2[0].toFixed(2)}–${row.clearEnergyRangeKWhM2[1].toFixed(2)}`;
-      const dliRange = `${row.clearDliRangeMol[0].toFixed(2)}–${row.clearDliRangeMol[1].toFixed(2)}`;
-      const statusCell =
-        row.statusLabel && row.filteredHours > 0
-          ? `${row.statusLabel}; ${row.filteredHours.toFixed(2)} h bare-branch filtered`
-          : (row.statusLabel ?? 'ok');
-      mdLines.push(
-        `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${filtWindow} | ${row.filteredHours.toFixed(2)} h | ${energyRange} | ${dliRange} | ${statusCell} |`,
-      );
-    }
-    mdLines.push('');
   }
 
   const reportText = mdLines.join('\n');
@@ -312,9 +390,12 @@ async function main(): Promise<void> {
         hEyeM: s.hEyeM,
         localTilt: s.localTilt,
         corridorSnap: s.corridorSnap,
+        buildingFootprints: s.buildingFootprints,
         occluderCounts: s.occluderCounts,
+        diagnosticOccluderCounts: s.diagnosticOccluderCounts,
         canopySummary: s.canopySummary,
         sevenDayForecast: s.sevenDayForecast,
+        summerSolsticeForecast: s.summerSolsticeForecast,
       })),
       null,
       2,

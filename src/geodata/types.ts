@@ -49,6 +49,25 @@ export type SurfacePriorAssumptions = {
   canopyThresholdM: number;
 };
 
+export type BuildingFootprintSource = 'nrcan-aeb' | 'osm' | 'synthetic';
+
+export type BuildingFootprint = {
+  id: string;
+  source: BuildingFootprintSource;
+  /** `rings[0]` = outer ring, `rings[1..]` = optional interior courtyard holes. */
+  rings: Array<Array<{ lat: number; lon: number }>>;
+  properties?: Record<string, string | number | null>;
+};
+
+export type BuildingFootprintCollection = {
+  source: BuildingFootprintSource | 'none';
+  fallbackReason?: string;
+  datasetUrl?: string;
+  fetchedAtUtc: string;
+  bboxWgs84?: [number, number, number, number];
+  footprints: BuildingFootprint[];
+};
+
 export type MaskFromSurfaceOptions = {
   /** Observer height above bare ground in metres (default `0.4`). */
   hEyeM?: number;
@@ -104,6 +123,12 @@ export type MaskFromSurfaceOptions = {
    * classify conservatively as `'unknown'` (100% opaque).
    */
   vegetationMinResidualM?: number;
+  /** Optional building footprints for authoritative `'structure'` vs `'vegetation'` classification. */
+  buildingFootprints?: readonly BuildingFootprint[];
+  /** Outward spatial buffer (m) around each building footprint polygon (default `1.0`). */
+  buildingBufferM?: number;
+  /** Provenance source label for `buildingFootprints` (e.g. `'nrcan-aeb'`, `'osm'`, `'none'`). */
+  buildingFootprintsSource?: BuildingFootprintCollection['source'];
   /** Dataset identifier recorded on emitted `Observation.source.dataset`. */
   datasetId?: string;
   /** ISO 8601 UTC timestamp for emitted `Observation.utc`. */
@@ -133,10 +158,12 @@ export type AzimuthHorizonBin = {
   dominantZone: DominantHorizonZone;
   obstacleDistM: number | null;
   obstacleHeightAboveSpotM: number | null;
-  /** Dominant occluder class for this bin; only `'vegetation'` may transmit in leaf-off. */
+  /** Authoritative occluder class (terrain-first, then footprint + buffer vs vegetation); only `'vegetation'` transmits in leaf-off. */
   occluder: OccluderKind;
-  /** Local 3×3 DSM OLS plane-fit RMS residual (m) of the evaluated patch, or `null` for terrain/insufficient cells. */
+  /** Diagnostic 3×3 DSM OLS plane-fit RMS residual (m), or `null` for terrain/insufficient cells. */
   dsmRoughnessM: number | null;
+  /** Diagnostic legacy 3×3 roughness-based occluder classification (for before-vs-after audit). */
+  diagnosticRoughnessOccluder: OccluderKind;
 };
 
 export type CanopyHistogramBin = {
@@ -228,6 +255,9 @@ export type SurfaceAnalysisResult = {
     nearCanopyMinM: number;
     structureMaxResidualM: number;
     vegetationMinResidualM: number;
+    buildingBufferM: number;
+    buildingFootprintsSource: string;
+    buildingFootprintCount: number;
   };
 };
 
@@ -356,6 +386,8 @@ export type CanopyMapOptions = {
   gpsRingRadiusM?: number;
   maxSnapSearchM?: number;
   maxCanopyM?: number;
+  buildingFootprints?: readonly BuildingFootprint[];
+  buildingBufferM?: number;
   width?: number;
   height?: number;
 };

@@ -5,6 +5,7 @@ import type { EngineSunLocator } from './groundTruth.ts';
 import { findNearestLowCanopySpot, sampleSurfaceAtEnuOffset } from './raymarch.ts';
 import type {
   AzimuthHorizonBin,
+  BuildingFootprint,
   CanopyHeightSummary,
   CanopyMapOptions,
   CanopyMapSpotInput,
@@ -333,6 +334,15 @@ export type CanopyPatchSpotInfo = {
   snap: LowCanopySnapResult;
 };
 
+export type CanopyPatchFootprint = {
+  id: string;
+  source: BuildingFootprint['source'];
+  label: string;
+  ringsEnu: Array<Array<{ eastM: number; northM: number }>>;
+  centroidEastM: number;
+  centroidNorthM: number;
+};
+
 export type CanopyPatchData = {
   spanM: number;
   halfSpanM: number;
@@ -340,6 +350,7 @@ export type CanopyPatchData = {
   /** Row 0 = northmost (`+halfSpanM - 0.5`), Col 0 = westmost (`-halfSpanM + 0.5`). */
   cells: Array<{ eastM: number; northM: number; chmM: number | null }>;
   spots: CanopyPatchSpotInfo[];
+  footprints: CanopyPatchFootprint[];
 };
 
 function classifyCanopyBucket(chmM: number | null): CanopyMapBucket | null {
@@ -360,7 +371,13 @@ export function extractCanopyPatch(
   dsm: SurfaceGrid,
   dtm: SurfaceGrid,
   spots: readonly CanopyMapSpotInput[],
-  options: { spanM?: number; maxSnapSearchM?: number; maxCanopyM?: number } = {},
+  options: {
+    spanM?: number;
+    maxSnapSearchM?: number;
+    maxCanopyM?: number;
+    buildingFootprints?: readonly BuildingFootprint[];
+    buildingBufferM?: number;
+  } = {},
 ): CanopyPatchData {
   if (spots.length === 0) {
     throw new Error('extractCanopyPatch requires at least one spot.');
@@ -418,12 +435,68 @@ export function extractCanopyPatch(
     };
   });
 
+  const footprints: CanopyPatchFootprint[] = [];
+  const rawFootprints = options.buildingFootprints ?? [];
+  const bufMarginM = Math.max(0, options.buildingBufferM ?? 1.0);
+  const clipExtentM = halfSpanM + bufMarginM + 1;
+
+  for (let idx = 0; idx < rawFootprints.length; idx++) {
+    const fp = rawFootprints[idx]!;
+    if (!fp.rings || fp.rings.length === 0) continue;
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    let sumE = 0;
+    let sumN = 0;
+    let outerCount = 0;
+
+    const ringsEnu = fp.rings.map((ring, rIdx) =>
+      ring.map((pt) => {
+        const enu = latLonToEnu(pt.lat, pt.lon, centerLat, centerLon);
+        const eastM = Number(enu.eastM.toFixed(2));
+        const northM = Number(enu.northM.toFixed(2));
+        if (rIdx === 0) {
+          if (eastM < minE) minE = eastM;
+          if (eastM > maxE) maxE = eastM;
+          if (northM < minN) minN = northM;
+          if (northM > maxN) maxN = northM;
+          sumE += eastM;
+          sumN += northM;
+          outerCount++;
+        }
+        return { eastM, northM };
+      }),
+    );
+
+    if (
+      outerCount < 3 ||
+      maxE < -clipExtentM ||
+      minE > clipExtentM ||
+      maxN < -clipExtentM ||
+      minN > clipExtentM
+    ) {
+      continue;
+    }
+
+    const shortId = fp.id.length <= 18 ? fp.id : `Bldg ${footprints.length + 1}`;
+    footprints.push({
+      id: fp.id,
+      source: fp.source,
+      label: shortId,
+      ringsEnu,
+      centroidEastM: Number((sumE / outerCount).toFixed(2)),
+      centroidNorthM: Number((sumN / outerCount).toFixed(2)),
+    });
+  }
+
   return {
     spanM,
     halfSpanM,
     cellSizeM: 1,
     cells,
     spots: spotInfos,
+    footprints,
   };
 }
 
@@ -439,10 +512,13 @@ export function renderCanopyMapSvg(
   spots: readonly CanopyMapSpotInput[],
   options: CanopyMapOptions = {},
 ): string {
+  const buildingBufferM = Math.max(0, options.buildingBufferM ?? 1.0);
   const patch = extractCanopyPatch(dsm, dtm, spots, {
     spanM: options.spanM ?? 40,
     maxSnapSearchM: options.maxSnapSearchM ?? 6,
     maxCanopyM: options.maxCanopyM ?? 1.5,
+    buildingFootprints: options.buildingFootprints,
+    buildingBufferM,
   });
 
   const width = options.width ?? 820;
@@ -466,6 +542,7 @@ export function renderCanopyMapSvg(
     '<marker id="snapArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
     '<path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#000000" />',
     '</marker>',
+    `<clipPath id="canopyMapClip"><rect x="${padL}" y="${padT}" width="${mapSizePx}" height="${mapSizePx}" /></clipPath>`,
     '</defs>',
     `<rect width="${width}" height="${height}" fill="#FFFFFF" />`,
     `<text x="${padL}" y="28" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="700" fill="#000000">${escapeXml(title)}</text>`,
@@ -501,6 +578,36 @@ export function renderCanopyMapSvg(
     `<rect x="${padL}" y="${padT}" width="${mapSizePx}" height="${mapSizePx}" fill="none" stroke="#000000" stroke-width="2" />`,
     `<text x="${padL + mapSizePx / 2}" y="${padT + mapSizePx + 38}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600" fill="#000000">East offset from strip centroid (m)</text>`,
   );
+
+  // Buffered building footprints (in relative ENU metres, clipped inside the map box)
+  if (patch.footprints.length > 0) {
+    lines.push('<g clip-path="url(#canopyMapClip)">');
+    const bufStrokePx = Math.max(0, 2 * buildingBufferM * pxPerM);
+    for (const fp of patch.footprints) {
+      const pathStr = fp.ringsEnu
+        .filter((ring) => ring.length >= 3)
+        .map(
+          (ring) =>
+            `${ring.map((pt, i) => `${i === 0 ? 'M' : 'L'}${toX(pt.eastM).toFixed(1)},${toY(pt.northM).toFixed(1)}`).join(' ')} Z`,
+        )
+        .join(' ');
+      if (!pathStr) continue;
+      if (bufStrokePx > 0) {
+        lines.push(
+          `<path d="${pathStr}" fill="none" stroke="#D55E00" stroke-width="${bufStrokePx.toFixed(1)}" stroke-linejoin="round" stroke-opacity="0.22" />`,
+        );
+      }
+      lines.push(
+        `<path d="${pathStr}" fill="#000000" fill-opacity="0.14" stroke="#000000" stroke-width="2" fill-rule="evenodd"><title>${escapeXml(fp.label)} (${escapeXml(fp.source)})</title></path>`,
+      );
+      const lx = Math.max(padL + 24, Math.min(padL + mapSizePx - 24, toX(fp.centroidEastM)));
+      const ly = Math.max(padT + 14, Math.min(padT + mapSizePx - 10, toY(fp.centroidNorthM)));
+      lines.push(
+        `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" fill="#000000">${escapeXml(fp.label)}</text>`,
+      );
+    }
+    lines.push('</g>');
+  }
 
   // Spot markers, 5 m GPS uncertainty rings, and low-corridor snap indicators
   patch.spots.forEach((sp, idx) => {
@@ -605,6 +712,12 @@ export function renderCanopyMapSvg(
     `<polygon points="${padL + 305},${botY - 5} ${padL + 311},${botY + 5} ${padL + 299},${botY + 5}" fill="#009E73" stroke="#000000" stroke-width="1.4" />`,
     `<text x="${padL + 318}" y="${botY + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#000000">Nearest low-canopy corridor target (&lt; 1.5 m)</text>`,
   );
+  if (patch.footprints.length > 0) {
+    lines.push(
+      `<rect x="${padL + 565}" y="${botY - 6}" width="14" height="12" fill="#000000" fill-opacity="0.14" stroke="#000000" stroke-width="1.6" />`,
+      `<text x="${padL + 585}" y="${botY + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#000000">Building (+${buildingBufferM.toFixed(0)} m buf)</text>`,
+    );
+  }
 
   lines.push('</svg>');
   return lines.join('\n');

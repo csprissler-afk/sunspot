@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Spot } from '../../contracts/types.ts';
-import type { GroundTruthEntry, SurfaceGrid } from '../../src/geodata/types.ts';
+import type {
+  BuildingFootprintCollection,
+  GroundTruthEntry,
+  SurfaceGrid,
+} from '../../src/geodata/types.ts';
 
 export const WORKSPACE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -13,8 +17,20 @@ export const DATA_DIR = path.join(WORKSPACE_ROOT, 'data');
 export const GEODATA_DIR = path.join(DATA_DIR, 'geodata');
 export const CLIPS_DIR = path.join(GEODATA_DIR, 'clips');
 export const REPORTS_DIR = path.join(GEODATA_DIR, 'reports');
+export const BUILDINGS_PATH = path.join(CLIPS_DIR, 'buildings.json');
 export const TEST_SPOTS_PATH = path.join(DATA_DIR, 'test-spots.json');
 export const GROUND_TRUTH_PATH = path.join(DATA_DIR, 'ground-truth.json');
+
+export type SpotPlacementMetadata = {
+  anchorLabel?: string;
+  anchorLat: number;
+  anchorLon: number;
+  mode: 'cartesian' | 'polar';
+  eastM: number;
+  northM: number;
+  distanceM?: number;
+  bearingDeg?: number;
+};
 
 export type RawTestSpotEntry = {
   id: string;
@@ -26,6 +42,7 @@ export type RawTestSpotEntry = {
   elevM?: number;
   tz?: string;
   heightAboveGroundM?: number;
+  placement?: SpotPlacementMetadata;
 };
 
 export type RawTestSpotsFile = {
@@ -38,6 +55,7 @@ export type LoadedSpot = Spot & {
   label: string;
   originalLat: number;
   originalLon: number;
+  placement?: SpotPlacementMetadata;
 };
 
 /** Loads private test spots from gitignored `data/test-spots.json`. */
@@ -62,7 +80,84 @@ export function loadTestSpots(filePath = TEST_SPOTS_PATH): LoadedSpot[] {
     elevM: s.elevM,
     tz: s.tz ?? defaultTz,
     heightAboveGroundM: s.heightAboveGroundM ?? 0,
+    ...(s.placement ? { placement: s.placement } : {}),
   }));
+}
+
+/**
+ * Updates an existing spot by `id` or appends a new spot in gitignored `data/test-spots.json`
+ * along with its offset-from-known-point `placement` provenance.
+ */
+export function upsertSpotWithOffset(
+  input: {
+    id: string;
+    label?: string;
+    lat: number;
+    lon: number;
+    placement: SpotPlacementMetadata;
+    tz?: string;
+    heightAboveGroundM?: number;
+  },
+  filePath = TEST_SPOTS_PATH,
+): LoadedSpot[] {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing ${filePath}.`);
+  }
+  const id = input.id.trim();
+  if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new Error(
+      `Invalid spot id "${input.id}"; expected alphanumeric, dash, or underscore characters.`,
+    );
+  }
+  if (!Number.isFinite(input.lat) || !Number.isFinite(input.lon)) {
+    throw new Error('Spot lat and lon must be finite numbers.');
+  }
+
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RawTestSpotsFile;
+  const latFixed = Number(input.lat.toFixed(7));
+  const lonFixed = Number(input.lon.toFixed(7));
+  const placementFixed: SpotPlacementMetadata = {
+    ...input.placement,
+    anchorLat: Number(input.placement.anchorLat.toFixed(7)),
+    anchorLon: Number(input.placement.anchorLon.toFixed(7)),
+    eastM: Number(input.placement.eastM.toFixed(3)),
+    northM: Number(input.placement.northM.toFixed(3)),
+    ...(input.placement.distanceM !== undefined
+      ? { distanceM: Number(input.placement.distanceM.toFixed(3)) }
+      : {}),
+    ...(input.placement.bearingDeg !== undefined
+      ? { bearingDeg: Number(input.placement.bearingDeg.toFixed(2)) }
+      : {}),
+  };
+
+  const existingIdx = raw.spots.findIndex((s) => s.id === id);
+  if (existingIdx >= 0) {
+    const prev = raw.spots[existingIdx]!;
+    raw.spots[existingIdx] = {
+      ...prev,
+      label: input.label?.trim() || prev.label || id,
+      originalLat: Number((prev.originalLat ?? prev.lat).toFixed(7)),
+      originalLon: Number((prev.originalLon ?? prev.lon).toFixed(7)),
+      lat: latFixed,
+      lon: lonFixed,
+      placement: placementFixed,
+    };
+  } else {
+    raw.spots.push({
+      id,
+      label: input.label?.trim() || id,
+      lat: latFixed,
+      lon: lonFixed,
+      originalLat: latFixed,
+      originalLon: lonFixed,
+      tz: input.tz ?? raw.tz ?? 'America/Toronto',
+      heightAboveGroundM: input.heightAboveGroundM ?? 0,
+      placement: placementFixed,
+    });
+  }
+
+  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2));
+  return loadTestSpots(filePath);
 }
 
 /**
@@ -200,4 +295,20 @@ export function saveGroundTruthEntries(
     entries: [...entries],
   };
   fs.writeFileSync(filePath, JSON.stringify(payload, null, 2));
+}
+
+export function writeBuildingFootprints(
+  collection: BuildingFootprintCollection,
+  filePath = BUILDINGS_PATH,
+): string {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(collection, null, 2));
+  return filePath;
+}
+
+export function readBuildingFootprints(
+  filePath = BUILDINGS_PATH,
+): BuildingFootprintCollection | null {
+  if (!fs.existsSync(filePath)) return null;
+  return JSON.parse(fs.readFileSync(filePath, 'utf8')) as BuildingFootprintCollection;
 }

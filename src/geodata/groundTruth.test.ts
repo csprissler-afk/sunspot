@@ -351,4 +351,31 @@ describe('Post-3B filtered bare-branch forecast & light-meter tau_beam calibrati
     expect(md).toContain('Light-Meter τ_beam Calibration');
     expect(md).toContain('diffuse-subtracted');
   });
+
+  it('computes Jun 21 Summer Solstice baseline with leaf-on mask and zero filtered bare-branch hours', () => {
+    // At lat ~44.0°, Jun 21 peak solar elevation reaches ~69.4°, so sun clears a 35° treeline for many hours.
+    const vegOnMask: HorizonMask = {
+      spotId: PICTON_SPOT.id,
+      leaf: 'on',
+      binDeg: 1,
+      lo: new Array<number>(360).fill(35),
+      hi: new Array<number>(360).fill(35),
+      occluder: new Array<OccluderKind>(360).fill('vegetation'),
+      terrainElDeg: new Array<number>(360).fill(5),
+    };
+
+    const rows = computeSevenDayForecast(PICTON_SPOT, vegOnMask, '2026-06-21', 1);
+    expect(rows).toHaveLength(1);
+    const solstice = rows[0]!;
+    expect(solstice.date).toBe('2026-06-21');
+    expect(solstice.predictedArrive).toMatch(/^\d{2}:\d{2}$/);
+    expect(solstice.predictedLeave).toMatch(/^\d{2}:\d{2}$/);
+    expect(solstice.directSunH[0]).toBeGreaterThan(5);
+    expect(solstice.filteredArrive).toBeNull();
+    expect(solstice.filteredLeave).toBeNull();
+    expect(solstice.filteredHours).toBe(0);
+    expect(solstice.clearEnergyRangeKWhM2[0]).toBeGreaterThan(3);
+    expect(solstice.clearEnergyRangeKWhM2[0]).toBe(solstice.clearEnergyRangeKWhM2[1]);
+    expect(solstice.clearDliRangeMol[0]).toBe(solstice.clearDliRangeMol[1]);
+  });
 });

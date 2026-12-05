@@ -14,6 +14,7 @@ import {
   DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE,
   DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
   effectiveSvf,
+  isTransmittingOccluder,
   resolveUnitFraction,
   svf,
   validateHorizonMask,
@@ -313,8 +314,7 @@ export function evaluateDayPrepared(
         if (unobstructed) {
           beamTrans = 1;
         } else if (
-          mask.leaf === 'off' &&
-          mask.occluder?.[bin] === 'vegetation' &&
+          isTransmittingOccluder(mask.occluder?.[bin], mask.leaf) &&
           elDegApparent > Math.max(0, mask.terrainElDeg?.[bin] ?? 0)
         ) {
           beamTrans = leafOffBeamTransmittance;

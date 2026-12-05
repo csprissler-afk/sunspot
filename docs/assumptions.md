@@ -6,6 +6,12 @@ In the app UI, any Result Card figure under **Details** that depends on uncalibr
 
 ---
 
+## 0. Measured Site Constants (Not Assumed)
+
+- **Escarpment terrain horizon:** Terrain horizon is about **8° from SE to SW** (Glenora / Lake on the Mountain escarpment), **measured directly from NRCan HRDEM DTM (`3 m–2 km`)**, not assumed (`north-edge` / `corridor-north` terrain peak `7.6°`, `south-edge` / `corridor-south` `8.2°`).
+
+---
+
 ## 1. Bare-Branch (Leaf-Off) Vegetation Transmission
 
 | Constant | Current Default | Where Used | Physical Meaning | How We Will Calibrate It |
@@ -17,11 +23,14 @@ In the app UI, any Result Card figure under **Details** that depends on uncalibr
 
 ## 2. Lidar DSM Occluder Classification & Canopy Thresholds
 
+- **Active classifier (building footprints + `1.0 m` buffer):** Raised cells (`DSM − DTM >= 1.5 m`) inside an **NRCan Automatically Extracted Buildings** footprint (falling back to **OpenStreetMap** building footprints) plus a `1.0 m` horizontal buffer are classified as `'structure'` (100% opaque year-round); all other `DSM − DTM >= 1.5 m` cells are classified as `'vegetation'`.
+
 | Constant | Current Default | Where Used | Physical Meaning | How We Will Calibrate It |
 |---|---|---|---|---|
-| `DEFAULT_STRUCTURE_MAX_RESIDUAL_M` | `0.20 m` | `src/geodata/raymarch.ts` (`classifyElevatedHitOccluder`), `src/geodata/types.ts` | Maximum 3×3 ordinary least-squares plane-fit RMS residual (in DSM elevation `z`) for an elevated obstacle to be tagged `'structure'` (100% opaque year-round, including house eaves via interior-patch check). | Inspect classified horizon bins (`*.mask.json` / sanity reports) around nearby buildings/roofs and verify zero false `'vegetation'` tags on house planes; adjust if 1 m HRDEM noise on steeper/multi-plane roofs exceeds `0.20 m`. |
-| `DEFAULT_VEGETATION_MIN_RESIDUAL_M` | `0.50 m` | `src/geodata/raymarch.ts` (`classifyElevatedHitOccluder`), `src/geodata/types.ts` | Minimum 3×3 OLS plane-fit RMS residual (with `>= 7/9` elevated neighbors) required to tag a cell `'vegetation'`. Values in `(0.20, 0.50)` or sparse edges (`< 7/9` elevated cells) fall back to `'unknown'` (opaque fail-safe). | Cross-check ambiguous `'unknown'` bins along hedgerows and treeline edges against field photos; narrow the ambiguous gap only if real deciduous crowns show RMS `< 0.50 m` without misclassifying dormer roofs. |
+| `buildingBufferM` | `1.0 m` | `src/geodata/raymarch.ts` (`analyzeSurface`, `pointInBufferedFootprintsEnu`) | Horizontal expansion around NRCan/OSM building footprint polygons to capture roof eaves/overhangs and 1 m HRDEM raster quantization as `'structure'`. | Inspect `canopy-map-40m.svg` and compare tagged `'structure'` vs `'vegetation'` bins against site photos of houses/outbuildings near the corridor. |
 | `canopyThresholdM` / `DEFAULT_NEAR_CANOPY_MIN_M` | `1.5 m` | `src/geodata/raymarch.ts` (`computeCanopyHistogram`, near-field `< 3 m` DSM gate, corridor snapping) | Minimum `DSM − DTM` height above bare earth counted as a blocking canopy/obstacle cell (ignoring grass, snow/stubble noise, and raised bed rims `< 1.5 m`). | Walk the strip with a tape measure / clinometer on low garden beds and brush edges; adjust if `1.0–1.5 m` shrubs cause early sun cutoff on Dec/winter low sun. |
+| `DEFAULT_STRUCTURE_MAX_RESIDUAL_M` *(diagnostic only)* | `0.20 m` | `src/geodata/raymarch.ts` (`diagnosticRoughnessOccluder`) | Legacy 3×3 OLS plane-fit RMS ceiling retained strictly as a per-bin diagnostic (`dsmRoughnessM` / `diagnosticRoughnessOccluder`), not used for classification. | Kept for before-vs-after comparisons against building-footprint classification. |
+| `DEFAULT_VEGETATION_MIN_RESIDUAL_M` *(diagnostic only)* | `0.50 m` | `src/geodata/raymarch.ts` (`diagnosticRoughnessOccluder`) | Legacy 3×3 OLS plane-fit RMS floor retained strictly as a diagnostic (`0.20–0.50 m` → `'unknown'` diagnostic). | Kept for before-vs-after comparisons against building-footprint classification. |
 
 ---
 

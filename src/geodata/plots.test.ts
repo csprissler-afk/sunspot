@@ -7,7 +7,12 @@ import {
   renderCanopyMapSvg,
   renderHorizonMaskSvg,
 } from './plots.ts';
-import type { AzimuthHorizonBin, CanopyHeightSummary, SurfaceGrid } from './types.ts';
+import type {
+  AzimuthHorizonBin,
+  BuildingFootprint,
+  CanopyHeightSummary,
+  SurfaceGrid,
+} from './types.ts';
 
 describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
   it('renders canopy histogram SVG with non-color patterns and zero leaked coordinates', () => {
@@ -74,6 +79,7 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
         obstacleHeightAboveSpotM: isForest ? 15 : 65,
         occluder: isForest ? 'vegetation' : 'terrain',
         dsmRoughnessM: isForest ? 1.1 : null,
+        diagnosticRoughnessOccluder: isForest ? 'vegetation' : 'terrain',
       };
     });
 
@@ -146,5 +152,33 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
     expect(svg).toContain('middle');
     expect(svg).not.toContain('44.0512');
     expect(svg).not.toContain('-77.0812');
+
+    // Verify optional buildingFootprints (+1 m buffer) render in relative ENU metres with zero raw lat/lon
+    const bldgCorners: Array<[number, number]> = [
+      [8, 6],
+      [16, 6],
+      [16, 14],
+      [8, 14],
+      [8, 6],
+    ];
+    const bldgRing = bldgCorners.map(([e, n]) => {
+      const p = enuToLatLon(e, n, anchorLat, anchorLon);
+      return { lat: p.latDeg, lon: p.lonDeg };
+    });
+    const bldg: BuildingFootprint = {
+      id: 'bldg-test-1',
+      source: 'synthetic',
+      rings: [bldgRing],
+    };
+    const svgWithBldgs = renderCanopyMapSvg(dsm, dtm, spots, {
+      buildingFootprints: [bldg],
+      buildingBufferM: 1.0,
+    });
+    expect(svgWithBldgs.startsWith('<svg')).toBe(true);
+    expect(svgWithBldgs.endsWith('</svg>')).toBe(true);
+    expect(svgWithBldgs).toContain('clip-path="url(#canopyMapClip)"');
+    expect(svgWithBldgs).toContain('Building (+1 m buf)');
+    expect(svgWithBldgs).not.toContain('44.05');
+    expect(svgWithBldgs).not.toContain('-77.08');
   });
 });

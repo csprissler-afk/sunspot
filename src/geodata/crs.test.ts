@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   EPSG3979_CONE_N,
+  computePointFromKnownOffset,
   enuToEpsg3979,
   enuToLatLon,
   epsg3979ConvergenceDeg,
@@ -62,5 +63,56 @@ describe('crs (EPSG:3979 & local true-north ENU)', () => {
       expect(enu2.eastM).toBeCloseTo(e, 3);
       expect(enu2.northM).toBeCloseTo(n, 3);
     }
+  });
+
+  it('computes target coordinates from known Cartesian and polar offsets and rejects invalid inputs', () => {
+    const anchorLat = 44.05;
+    const anchorLon = -77.08;
+
+    const cart = computePointFromKnownOffset(anchorLat, anchorLon, {
+      mode: 'cartesian',
+      eastM: 12.5,
+      northM: -7.25,
+    });
+    expect(cart.eastM).toBeCloseTo(12.5, 6);
+    expect(cart.northM).toBeCloseTo(-7.25, 6);
+    const backCart = latLonToEnu(cart.lat, cart.lon, anchorLat, anchorLon);
+    expect(backCart.eastM).toBeCloseTo(12.5, 3);
+    expect(backCart.northM).toBeCloseTo(-7.25, 3);
+
+    const cardinals: Array<{ bearingDeg: number; expE: number; expN: number }> = [
+      { bearingDeg: 0, expE: 0, expN: 10 },
+      { bearingDeg: 90, expE: 10, expN: 0 },
+      { bearingDeg: 180, expE: 0, expN: -10 },
+      { bearingDeg: 270, expE: -10, expN: 0 },
+      { bearingDeg: 45, expE: Math.SQRT1_2 * 10, expN: Math.SQRT1_2 * 10 },
+    ];
+    for (const c of cardinals) {
+      const pol = computePointFromKnownOffset(anchorLat, anchorLon, {
+        mode: 'polar',
+        distanceM: 10,
+        bearingDeg: c.bearingDeg,
+      });
+      expect(pol.eastM).toBeCloseTo(c.expE, 4);
+      expect(pol.northM).toBeCloseTo(c.expN, 4);
+      const backPol = latLonToEnu(pol.lat, pol.lon, anchorLat, anchorLon);
+      expect(backPol.eastM).toBeCloseTo(c.expE, 3);
+      expect(backPol.northM).toBeCloseTo(c.expN, 3);
+    }
+
+    expect(() =>
+      computePointFromKnownOffset(anchorLat, anchorLon, {
+        mode: 'polar',
+        distanceM: -1,
+        bearingDeg: 90,
+      }),
+    ).toThrow(/distanceM/);
+    expect(() =>
+      computePointFromKnownOffset(NaN, anchorLon, {
+        mode: 'cartesian',
+        eastM: 1,
+        northM: 2,
+      }),
+    ).toThrow(/anchor/);
   });
 });

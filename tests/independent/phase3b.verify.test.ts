@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -23,8 +23,10 @@ import {
 import {
   analyzeSurface,
   computeLocalTerrainTilt,
+  computePointFromKnownOffset,
   computeSevenDayForecast,
   estimateTauBeamFromLightMeter,
+  type BuildingFootprint,
   type SurfaceGrid,
 } from '../../src/geodata';
 import {
@@ -59,6 +61,66 @@ const PICTON_SPOT: Spot = {
 // ============================================================================
 // Independent Reference Helpers (zero shared code with builder tests/helpers)
 // ============================================================================
+
+const WGS84_A = 6_378_137.0;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2 - WGS84_F);
+
+function independentEnuToLatLon(
+  eastM: number,
+  northM: number,
+  anchorLat: number,
+  anchorLon: number,
+): { lat: number; lon: number } {
+  const phi = anchorLat * D2R;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const denom = 1 - WGS84_E2 * sinPhi * sinPhi;
+  const nu = WGS84_A / Math.sqrt(denom);
+  const rho = (WGS84_A * (1 - WGS84_E2)) / Math.pow(denom, 1.5);
+  return {
+    lat: anchorLat + (northM / rho) * R2D,
+    lon: anchorLon + (eastM / (nu * cosPhi)) * R2D,
+  };
+}
+
+function independentLatLonToEnu(
+  lat: number,
+  lon: number,
+  anchorLat: number,
+  anchorLon: number,
+): { eastM: number; northM: number } {
+  const phi = anchorLat * D2R;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const denom = 1 - WGS84_E2 * sinPhi * sinPhi;
+  const nu = WGS84_A / Math.sqrt(denom);
+  const rho = (WGS84_A * (1 - WGS84_E2)) / Math.pow(denom, 1.5);
+  return {
+    eastM: (lon - anchorLon) * D2R * nu * cosPhi,
+    northM: (lat - anchorLat) * D2R * rho,
+  };
+}
+
+function makeEnuFootprintBox(
+  id: string,
+  minEastM: number,
+  maxEastM: number,
+  minNorthM: number,
+  maxNorthM: number,
+  anchorLat: number,
+  anchorLon: number,
+): BuildingFootprint {
+  const p0 = independentEnuToLatLon(minEastM, minNorthM, anchorLat, anchorLon);
+  const p1 = independentEnuToLatLon(maxEastM, minNorthM, anchorLat, anchorLon);
+  const p2 = independentEnuToLatLon(maxEastM, maxNorthM, anchorLat, anchorLon);
+  const p3 = independentEnuToLatLon(minEastM, maxNorthM, anchorLat, anchorLon);
+  return {
+    id,
+    source: 'synthetic',
+    rings: [[p0, p1, p2, p3, p0]],
+  };
+}
 
 function makeEnuGrid(
   halfSpanM: number,
@@ -498,11 +560,13 @@ describe('Independent Verification — Phase 3B', () => {
     vi.restoreAllMocks();
   });
 
-  it('3B.1 Roughness-based occluder tagging: flat/gable houses (interior & eaves) opaque, rough crown vegetation over 8° ridge, ambiguous hedge unknown, bare terrain', () => {
+  it('3B.1 Building-footprint (+1 m buffer) classifier: houses inside footprint+1m strictly structure, smooth & rough obstacles outside strictly vegetation, bare earth terrain, roughness strictly diagnostic', () => {
     const baseElev = 80;
     const flatDtm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => baseElev);
 
-    // (a1) Flat-roof house due South: sharp vertical walls & eave hits along north = -15 m
+    // (a1) Flat-roof house due South (e in [-10,10], n in [-25,-15]): matching footprint covers
+    // bilinear wall/eave halo within the +1.0 m buffer, AND a 0.8 m inset eave check proves the
+    // 1.0 m buffer classifies eaves strictly as 'structure' (vs 'vegetation' when buffer === 0).
     const flatHouseEaveDsm = makeEnuGrid(
       115,
       1,
@@ -510,33 +574,50 @@ describe('Independent Verification — Phase 3B', () => {
       PICTON_SPOT.lon,
       (e, n) => (e >= -10 && e <= 10 && n >= -25 && n <= -15 ? baseElev + 8 : baseElev),
     );
-    const flatEaveAnalysis = analyzeSurface(PICTON_SPOT, flatHouseEaveDsm, flatDtm);
-    for (let az = 155; az <= 205; az++) {
-      expect(flatEaveAnalysis.bins[az]!.occluder).toBe('structure');
-      expect(flatEaveAnalysis.bins[az]!.occluder).not.toBe('vegetation');
-    }
-    expect(flatEaveAnalysis.bins[180]!.obstacleDistM).toBeLessThanOrEqual(16); // eave hit at ~15 m
-
-    // (a2) Mono-pitch flat roof whose peak winning hit is strictly an INTERIOR cell (north = -20 m, groundCount === 0)
-    const flatHouseInteriorDsm = makeEnuGrid(
-      115,
-      1,
+    const flatEaveFootprint = makeEnuFootprintBox(
+      'flat-eave-house',
+      -10,
+      10,
+      -25,
+      -15,
       PICTON_SPOT.lat,
       PICTON_SPOT.lon,
-      (e, n) => {
-        if (e < -12 || e > 12 || n < -26 || n > -15) return baseElev;
-        if (n >= -20) return baseElev + 6 + 0.5 * (-n - 15); // rises from 6.0 m at -15 to 8.5 m at -20
-        return baseElev + 8.5 - 0.1 * (-n - 20); // smooth plateau/back slope 8.4..7.9 m
-      },
     );
-    const flatInteriorAnalysis = analyzeSurface(PICTON_SPOT, flatHouseInteriorDsm, flatDtm);
-    expect(flatInteriorAnalysis.bins[180]!.obstacleDistM).toBeGreaterThanOrEqual(19);
-    for (let az = 160; az <= 200; az++) {
-      expect(flatInteriorAnalysis.bins[az]!.occluder).toBe('structure');
-      expect(flatInteriorAnalysis.bins[az]!.occluder).not.toBe('vegetation');
+    const flatEaveAnalysis = analyzeSurface(PICTON_SPOT, flatHouseEaveDsm, flatDtm, {
+      buildingFootprints: [flatEaveFootprint],
+      buildingBufferM: 1.0,
+      buildingFootprintsSource: 'synthetic',
+    });
+    expect(flatEaveAnalysis.bins[180]!.obstacleDistM).toBeLessThanOrEqual(16); // eave hit at ~15 m
+    for (let az = 155; az <= 205; az++) {
+      const b = flatEaveAnalysis.bins[az]!;
+      expect(b.occluder).toBe('structure');
+      expect(b.occluder).not.toBe('vegetation');
+      expect(typeof b.diagnosticRoughnessOccluder).toBe('string');
     }
 
-    // (b) Pitched gable house due South: eave = 5.5 m at -14/-28, ridge = 10.5 m at -21 (hits ridge interior at 180°, eaves at sides)
+    // Explicit 0.8 m eave overhang check at az=180°: buffer=1.0 -> 'structure', buffer=0 -> 'vegetation'
+    const insetEaveFootprint = makeEnuFootprintBox(
+      'inset-eave-house',
+      -9.2,
+      9.2,
+      -24.2,
+      -15.8,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+    const eaveWithBuffer = analyzeSurface(PICTON_SPOT, flatHouseEaveDsm, flatDtm, {
+      buildingFootprints: [insetEaveFootprint],
+      buildingBufferM: 1.0,
+    });
+    const eaveNoBuffer = analyzeSurface(PICTON_SPOT, flatHouseEaveDsm, flatDtm, {
+      buildingFootprints: [insetEaveFootprint],
+      buildingBufferM: 0,
+    });
+    expect(eaveWithBuffer.bins[180]!.occluder).toBe('structure');
+    expect(eaveNoBuffer.bins[180]!.occluder).toBe('vegetation');
+
+    // (a2) Pitched gable house due South (e in [-14,14], n in [-28,-14]): hits ridge interior at 180°, eaves at sides
     const gableDsm = makeEnuGrid(
       115,
       1,
@@ -547,19 +628,27 @@ describe('Independent Verification — Phase 3B', () => {
         return baseElev + 5.5 + 5.0 * (1 - Math.abs(n + 21) / 7);
       },
     );
-    const gableAnalysis = analyzeSurface(PICTON_SPOT, gableDsm, flatDtm);
+    const gableFootprint = makeEnuFootprintBox(
+      'gable-house',
+      -14,
+      14,
+      -28,
+      -14,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+    const gableAnalysis = analyzeSurface(PICTON_SPOT, gableDsm, flatDtm, {
+      buildingFootprints: [gableFootprint],
+      buildingBufferM: 1.0,
+    });
     expect(gableAnalysis.bins[180]!.obstacleDistM).toBeGreaterThanOrEqual(20); // ridge hit
     for (let az = 152; az <= 208; az++) {
       expect(gableAnalysis.bins[az]!.occluder).toBe('structure');
       expect(gableAnalysis.bins[az]!.occluder).not.toBe('vegetation');
     }
 
-    // Zero leaf-off beam or diffuse transmission in evaluateDay for ALL house masks
-    for (const houseMask of [
-      flatEaveAnalysis.leafOffMask,
-      flatInteriorAnalysis.leafOffMask,
-      gableAnalysis.leafOffMask,
-    ]) {
+    // Zero leaf-off beam or diffuse transmission in evaluateDay for ALL buffered-footprint house masks
+    for (const houseMask of [flatEaveAnalysis.leafOffMask, gableAnalysis.leafOffMask]) {
       const decLeafOff = evaluateDay('2026-12-21', PICTON_SPOT, houseMask);
       const decZeroTau = evaluateDay('2026-12-21', PICTON_SPOT, houseMask, {
         leafOffBeamTransmittance: 0,
@@ -568,7 +657,7 @@ describe('Independent Verification — Phase 3B', () => {
       expect(decLeafOff).toEqual(decZeroTau);
     }
 
-    // (c) Jagged rough tree crown (+/- 1.5–3 m irregular heights) over an 8° bare terrain ridge due South
+    // (b1) Jagged rough tree crown over an 8.2° bare terrain ridge due South, OUTSIDE any footprint
     const tan8 = Math.tan(8.2 * D2R);
     const ridgeDtm = makeEnuGrid(115, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (_e, n) => {
       if (n >= -10) return baseElev;
@@ -599,10 +688,24 @@ describe('Independent Verification — Phase 3B', () => {
         return zT;
       },
     );
-    const treeAnalysis = analyzeSurface(PICTON_SPOT, roughTreeDsm, ridgeDtm);
+    const distantHouseFootprint = makeEnuFootprintBox(
+      'distant-house',
+      40,
+      52,
+      40,
+      52,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+    const treeAnalysis = analyzeSurface(PICTON_SPOT, roughTreeDsm, ridgeDtm, {
+      buildingFootprints: [distantHouseFootprint],
+      buildingBufferM: 1.0,
+    });
     for (let az = 160; az <= 200; az++) {
       const bin = treeAnalysis.bins[az]!;
       expect(bin.occluder).toBe('vegetation');
+      expect(bin.diagnosticRoughnessOccluder).toBe('vegetation');
+      expect(bin.dsmRoughnessM).toBeGreaterThan(0.5);
       expect(Math.abs(bin.terrainElDeg - indRidgeTerrain[az]!)).toBeLessThanOrEqual(0.5);
       expect(bin.terrainElDeg).toBeGreaterThan(7.4);
       expect(bin.terrainElDeg).toBeLessThan(8.8);
@@ -615,7 +718,37 @@ describe('Independent Verification — Phase 3B', () => {
     });
     expect(treeDecOff.energyKWhM2.clear).toBeGreaterThan(treeDecOpaque.energyKWhM2.clear);
 
-    // (d) Ambiguous intermediate-roughness hedge (+/- 0.34 m checkerboard => OLS RMS ~ 0.338 m in (0.20, 0.50))
+    // (b2) Smooth canopy (mono-pitch flat top, diagnosticRoughnessOccluder === 'structure') AND
+    // intermediate-roughness hedge (+/- 0.34 m, diagnosticRoughnessOccluder === 'unknown')
+    // OUTSIDE buffered footprints -> MUST classify strictly as 'vegetation' (roughness never overrides!)
+    const smoothCanopyDsm = makeEnuGrid(
+      115,
+      1,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+      (e, n) => {
+        if (e < -12 || e > 12 || n < -26 || n > -15) return baseElev;
+        if (n >= -20) return baseElev + 6 + 0.5 * (-n - 15);
+        return baseElev + 8.5 - 0.1 * (-n - 20);
+      },
+    );
+    const smoothCanopyAnalysis = analyzeSurface(PICTON_SPOT, smoothCanopyDsm, flatDtm, {
+      buildingFootprints: [distantHouseFootprint],
+      buildingBufferM: 1.0,
+    });
+    for (let az = 160; az <= 200; az++) {
+      const bin = smoothCanopyAnalysis.bins[az]!;
+      expect(bin.occluder).toBe('vegetation');
+      expect(bin.diagnosticRoughnessOccluder).toBe('structure'); // diagnostic only!
+      expect(bin.dsmRoughnessM).toBeLessThanOrEqual(0.2);
+    }
+    const smoothDecOff = evaluateDay('2026-12-21', PICTON_SPOT, smoothCanopyAnalysis.leafOffMask);
+    const smoothDecOpaque = evaluateDay('2026-12-21', PICTON_SPOT, smoothCanopyAnalysis.leafOffMask, {
+      leafOffBeamTransmittance: 0,
+      leafOffDiffuseTransmittance: 0,
+    });
+    expect(smoothDecOff.energyKWhM2.clear).toBeGreaterThan(smoothDecOpaque.energyKWhM2.clear);
+
     const hedgeDsm = makeEnuGrid(
       115,
       1,
@@ -628,28 +761,29 @@ describe('Independent Verification — Phase 3B', () => {
         return baseElev;
       },
     );
-    const hedgeAnalysis = analyzeSurface(PICTON_SPOT, hedgeDsm, flatDtm);
+    const hedgeAnalysis = analyzeSurface(PICTON_SPOT, hedgeDsm, flatDtm, {
+      buildingFootprints: [distantHouseFootprint],
+      buildingBufferM: 1.0,
+    });
     for (let az = 160; az <= 200; az++) {
       const bin = hedgeAnalysis.bins[az]!;
-      expect(bin.occluder).toBe('unknown');
+      expect(bin.occluder).toBe('vegetation');
+      expect(bin.diagnosticRoughnessOccluder).toBe('unknown'); // diagnostic only!
       expect(bin.dsmRoughnessM).toBeGreaterThan(0.2);
       expect(bin.dsmRoughnessM).toBeLessThan(0.5);
     }
-    expect(evaluateDay('2026-12-21', PICTON_SPOT, hedgeAnalysis.leafOffMask)).toEqual(
-      evaluateDay('2026-12-21', PICTON_SPOT, hedgeAnalysis.leafOffMask, {
-        leafOffBeamTransmittance: 0,
-        leafOffDiffuseTransmittance: 0,
-      }),
-    );
 
-    // (e) Bare terrain (DSM === DTM)
-    const bareRidgeAnalysis = analyzeSurface(PICTON_SPOT, ridgeDtm, ridgeDtm);
+    // (c) Bare terrain (DSM === DTM, even with a footprint box over bare ground) -> strictly 'terrain'
+    const bareRidgeAnalysis = analyzeSurface(PICTON_SPOT, ridgeDtm, ridgeDtm, {
+      buildingFootprints: [flatEaveFootprint],
+      buildingBufferM: 1.0,
+    });
     for (let az = 0; az < HORIZON_MASK_BINS; az++) {
-      expect(bareRidgeAnalysis.bins[az]!.occluder).toBe('terrain');
-      expect(bareRidgeAnalysis.bins[az]!.combinedElDeg).toBeCloseTo(
-        bareRidgeAnalysis.bins[az]!.terrainElDeg,
-        4,
-      );
+      const bin = bareRidgeAnalysis.bins[az]!;
+      expect(bin.occluder).toBe('terrain');
+      expect(bin.diagnosticRoughnessOccluder).toBe('terrain');
+      expect(bin.dsmRoughnessM).toBeNull();
+      expect(bin.combinedElDeg).toBeCloseTo(bin.terrainElDeg, 4);
     }
     expect(evaluateDay('2026-12-21', PICTON_SPOT, bareRidgeAnalysis.leafOffMask)).toEqual(
       evaluateDay('2026-12-21', PICTON_SPOT, bareRidgeAnalysis.leafOffMask, {
@@ -659,7 +793,7 @@ describe('Independent Verification — Phase 3B', () => {
     );
 
     console.info(
-      `[verify 3B.1 occluders] flatEave=${flatEaveAnalysis.bins[180]!.occluder} flatInt=${flatInteriorAnalysis.bins[180]!.occluder} gable=${gableAnalysis.bins[180]!.occluder} tree=${treeAnalysis.bins[180]!.occluder}(terr=${treeAnalysis.bins[180]!.terrainElDeg.toFixed(2)}°) hedge=${hedgeAnalysis.bins[180]!.occluder}(rms=${hedgeAnalysis.bins[180]!.dsmRoughnessM}) bare=${bareRidgeAnalysis.bins[180]!.occluder}`,
+      `[verify 3B.1 footprints] flatEave=${flatEaveAnalysis.bins[180]!.occluder}(diag=${flatEaveAnalysis.bins[180]!.diagnosticRoughnessOccluder}) gable=${gableAnalysis.bins[180]!.occluder} tree=${treeAnalysis.bins[180]!.occluder}(terr=${treeAnalysis.bins[180]!.terrainElDeg.toFixed(2)}°) smoothOut=${smoothCanopyAnalysis.bins[180]!.occluder}(diag=${smoothCanopyAnalysis.bins[180]!.diagnosticRoughnessOccluder}) hedgeOut=${hedgeAnalysis.bins[180]!.occluder}(diag=${hedgeAnalysis.bins[180]!.diagnosticRoughnessOccluder}) bare=${bareRidgeAnalysis.bins[180]!.occluder}`,
     );
   }, 20_000);
 
@@ -1790,6 +1924,14 @@ describe('Independent Verification — Phase 3B', () => {
       '0.20',
       'DEFAULT_VEGETATION_MIN_RESIDUAL_M',
       '0.50',
+      'buildingBufferM',
+      '1.0 m',
+      'NRCan Automatically Extracted Buildings',
+      'OpenStreetMap',
+      'diagnosticRoughnessOccluder',
+      'diagnostic only',
+      'measured directly from NRCan HRDEM DTM',
+      'not assumed',
       'canopyThresholdM',
       '1.5',
       'assumedLeafOnCrownExtraM',
@@ -1996,8 +2138,147 @@ describe('Independent Verification — Phase 3B', () => {
       }),
     ).toThrow();
 
+    // (g) Jun 21 leaf-on forecast MUST have filteredArrive: null, filteredLeave: null, filteredHours: 0
+    const pureVegOn: HorizonMask = { ...pureVegOff, leaf: 'on' };
+    const jun21Rows = computeSevenDayForecast(PICTON_SPOT, pureVegOn, '2026-06-21', 1);
+    expect(jun21Rows).toHaveLength(1);
+    expect(jun21Rows[0]!.date).toBe('2026-06-21');
+    expect(jun21Rows[0]!.filteredArrive).toBeNull();
+    expect(jun21Rows[0]!.filteredLeave).toBeNull();
+    expect(jun21Rows[0]!.filteredHours).toBe(0);
+    expect(jun21Rows[0]!.clearEnergyRangeKWhM2[0]).toBe(jun21Rows[0]!.clearEnergyRangeKWhM2[1]);
+
+    // (h) Offset placement computePointFromKnownOffset (Cartesian & Polar) round-trip <= 0.05 m
+    const cartOffset = computePointFromKnownOffset(PICTON_SPOT.lat, PICTON_SPOT.lon, {
+      mode: 'cartesian',
+      eastM: 18.4,
+      northM: -12.7,
+    });
+    expect(cartOffset.eastM).toBeCloseTo(18.4, 3);
+    expect(cartOffset.northM).toBeCloseTo(-12.7, 3);
+    const cartRt = independentLatLonToEnu(
+      cartOffset.lat,
+      cartOffset.lon,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+    const cartErrM = Math.hypot(cartRt.eastM - 18.4, cartRt.northM - -12.7);
+    expect(cartErrM).toBeLessThanOrEqual(0.05);
+
+    const polarOffset = computePointFromKnownOffset(PICTON_SPOT.lat, PICTON_SPOT.lon, {
+      mode: 'polar',
+      distanceM: 25.0,
+      bearingDeg: 215.5,
+    });
+    const expPolarEast = 25.0 * Math.sin(215.5 * D2R);
+    const expPolarNorth = 25.0 * Math.cos(215.5 * D2R);
+    expect(Math.abs(polarOffset.eastM - expPolarEast)).toBeLessThanOrEqual(0.01);
+    expect(Math.abs(polarOffset.northM - expPolarNorth)).toBeLessThanOrEqual(0.01);
+    const polarRt = independentLatLonToEnu(
+      polarOffset.lat,
+      polarOffset.lon,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+    const polarErrM = Math.hypot(polarRt.eastM - expPolarEast, polarRt.northM - expPolarNorth);
+    expect(polarErrM).toBeLessThanOrEqual(0.05);
+
+    // (i) Live footprint report audit (data/geodata/reports/sanity-summary.json & *.mask.json)
+    const reportsDir = resolve(process.cwd(), 'data/geodata/reports');
+    let liveFootprintSource = 'absent';
+    if (existsSync(reportsDir)) {
+      const spotsPath = resolve(process.cwd(), 'data/test-spots.json');
+      const secretSubstrings: string[] = [];
+      if (existsSync(spotsPath)) {
+        const parsedSpots = JSON.parse(readFileSync(spotsPath, 'utf8')) as {
+          spots?: Array<{
+            lat: number;
+            lon: number;
+            originalLat?: number;
+            originalLon?: number;
+          }>;
+        };
+        for (const s of parsedSpots.spots ?? []) {
+          for (const v of [s.lat, s.lon, s.originalLat, s.originalLon]) {
+            if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+            secretSubstrings.push(v.toFixed(3), v.toFixed(4), v.toFixed(5));
+          }
+        }
+      }
+
+      const summaryPath = join(reportsDir, 'sanity-summary.json');
+      expect(existsSync(summaryPath)).toBe(true);
+      const summaryText = readFileSync(summaryPath, 'utf8');
+      for (let i = 0; i < secretSubstrings.length; i++) {
+        expect(summaryText.includes(secretSubstrings[i]!)).toBe(false);
+      }
+
+      const summaryRows = JSON.parse(summaryText) as Array<{
+        spotId: string;
+        buildingFootprints?: { source: string; count: number; bufferM: number };
+        occluderCounts?: Record<'terrain' | 'vegetation' | 'structure' | 'unknown', number>;
+        diagnosticOccluderCounts?: Record<'terrain' | 'vegetation' | 'structure' | 'unknown', number>;
+        sevenDayForecast?: Array<{ date: string }>;
+        summerSolsticeForecast?: Array<{
+          date: string;
+          filteredArrive: string | null;
+          filteredLeave: string | null;
+          filteredHours: number;
+        }>;
+      }>;
+      expect(summaryRows.length).toBeGreaterThanOrEqual(2);
+
+      for (const row of summaryRows) {
+        expect(row.buildingFootprints?.source).toBe('nrcan-aeb');
+        expect(row.buildingFootprints?.count).toBeGreaterThan(0);
+        expect(row.buildingFootprints?.bufferM).toBe(1);
+        expect(row.occluderCounts).toBeDefined();
+        expect(row.diagnosticOccluderCounts).toBeDefined();
+        expect(row.occluderCounts!.unknown).toBe(0);
+        const sumAfter =
+          row.occluderCounts!.terrain +
+          row.occluderCounts!.vegetation +
+          row.occluderCounts!.structure +
+          row.occluderCounts!.unknown;
+        const sumBefore =
+          row.diagnosticOccluderCounts!.terrain +
+          row.diagnosticOccluderCounts!.vegetation +
+          row.diagnosticOccluderCounts!.structure +
+          row.diagnosticOccluderCounts!.unknown;
+        expect(sumAfter).toBe(360);
+        expect(sumBefore).toBe(360);
+        expect(row.sevenDayForecast).toHaveLength(7);
+        expect(row.summerSolsticeForecast?.some((r) => r.date === '2026-06-21')).toBe(true);
+        const sol = row.summerSolsticeForecast!.find((r) => r.date === '2026-06-21')!;
+        expect(sol.filteredArrive).toBeNull();
+        expect(sol.filteredLeave).toBeNull();
+        expect(sol.filteredHours).toBe(0);
+
+        const maskPath = join(reportsDir, `${row.spotId}.mask.json`);
+        const maskText = readFileSync(maskPath, 'utf8');
+        for (let i = 0; i < secretSubstrings.length; i++) {
+          expect(maskText.includes(secretSubstrings[i]!)).toBe(false);
+        }
+        const maskJson = JSON.parse(maskText) as {
+          assumptions?: { buildingFootprintsSource?: string };
+          buildingFootprints?: { source: string; count: number; bufferM: number };
+          occluderCounts?: Record<string, number>;
+          diagnosticOccluderCounts?: Record<string, number>;
+          sevenDayForecast?: unknown[];
+          summerSolsticeForecast?: Array<{ date: string }>;
+        };
+        expect(maskJson.assumptions?.buildingFootprintsSource).toBe('nrcan-aeb');
+        expect(maskJson.buildingFootprints?.source).toBe('nrcan-aeb');
+        expect(maskJson.occluderCounts?.unknown).toBe(0);
+        expect(maskJson.diagnosticOccluderCounts).toBeDefined();
+        expect(maskJson.sevenDayForecast).toHaveLength(7);
+        expect(maskJson.summerSolsticeForecast?.some((r) => r.date === '2026-06-21')).toBe(true);
+        liveFootprintSource = maskJson.assumptions!.buildingFootprintsSource!;
+      }
+    }
+
     console.info(
-      `[verify 3B.10 dec8-10+tau] dec9=${pureRows[1]!.filteredArrive}–${pureRows[1]!.filteredLeave}(${pureRows[1]!.filteredHours}h) diffSub=${diffSub.tauBeamEst.toFixed(4)}(ind=${indDiffTau.toFixed(4)}) deconv=${deconv.tauBeamEst.toFixed(4)}(ind=${indDeconvTau.toFixed(4)},delta=${deconv.deltaVsDefault})`,
+      `[verify 3B.10 dec8-10+jun21+offset+tau] dec9=${pureRows[1]!.filteredArrive}–${pureRows[1]!.filteredLeave}(${pureRows[1]!.filteredHours}h) jun21Filtered=${jun21Rows[0]!.filteredHours}h cartErr=${cartErrM.toFixed(4)}m polarErr=${polarErrM.toFixed(4)}m diffSub=${diffSub.tauBeamEst.toFixed(4)} deconv=${deconv.tauBeamEst.toFixed(4)} liveFootprints=${liveFootprintSource}`,
     );
   });
 });

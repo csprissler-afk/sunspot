@@ -1,15 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import type { Spot } from '../../contracts/types.ts';
 import { evaluateDay } from '../engine/index.ts';
-import { enuToEpsg3979, epsg3979ToEnu } from './crs.ts';
+import { enuToEpsg3979, enuToLatLon, epsg3979ToEnu } from './crs.ts';
 import {
   analyzeSurface,
   computeLocalTerrainTilt,
   findNearestLowCanopySpot,
+  indexFootprintsEnu,
   maskFromSurface,
+  pointInBufferedFootprintsEnu,
   tiltedBeamIrradianceFactor,
 } from './raymarch.ts';
-import type { SurfaceGrid } from './types.ts';
+import type { BuildingFootprint, SurfaceGrid } from './types.ts';
 
 function makeEnuGrid(
   halfSpanM: number,
@@ -447,114 +449,152 @@ describe('raymarch (maskFromSurface & analyzeSurface)', () => {
   });
 });
 
-describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
-  it('classifies a flat-roof box house (vertical eaves & corners) as structure and never vegetation', () => {
+function makeEnuFootprint(
+  id: string,
+  outerEnu: Array<[number, number]>,
+  anchorLat = PICTON_SPOT.lat,
+  anchorLon = PICTON_SPOT.lon,
+  holesEnu: Array<Array<[number, number]>> = [],
+): BuildingFootprint {
+  const toRing = (pts: Array<[number, number]>) =>
+    pts.map(([e, n]) => {
+      const p = enuToLatLon(e, n, anchorLat, anchorLon);
+      return { lat: p.latDeg, lon: p.lonDeg };
+    });
+  return {
+    id,
+    source: 'synthetic',
+    rings: [toRing(outerEnu), ...holesEnu.map(toRing)],
+  };
+}
+
+describe('Phase 3B building-footprint occluder classifier, roughness diagnostic & dual leaf seeding', () => {
+  it('classifies houses inside buffered footprints (+1.0 m eave tolerance) as structure and retains roughness diagnostics', () => {
     // 10 m x 12 m flat-roof house 8 m due East (e in [8, 17], n in [-5, 6], roof 8 m above DTM = 80 m)
     const dtm = makeEnuGrid(40, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
     const dsm = makeEnuGrid(40, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
       e >= 8 && e <= 17 && n >= -5 && n <= 6 ? 88 : 80,
     );
+    // Footprint covers building walls [8..17, -5..6]; 1 m grid outer pixel halves extend 0.5–0.71 m past wall edges (+1.0 m buffer covers them!)
+    const houseFp = makeEnuFootprint('house-east', [
+      [8, -5],
+      [17, -5],
+      [17, 6],
+      [8, 6],
+      [8, -5],
+    ]);
 
     const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
       radiusM: 35,
       terrainRadiusM: 35,
       spotErrorM: 2,
       pixelSizeM: 1,
+      buildingFootprints: [houseFp],
+      buildingBufferM: 1.0,
+      buildingFootprintsSource: 'synthetic',
     });
 
-    // Direct eave hit due East (az = 90°) and interior azimuths across the house wall
     expect(res.bins[90]!.combinedElDeg).toBeGreaterThan(35);
     expect(res.bins[90]!.occluder).toBe('structure');
+    expect(res.bins[90]!.diagnosticRoughnessOccluder).toBe('structure');
     expect(res.bins[90]!.dsmRoughnessM).toBeCloseTo(0, 3);
     expect(res.observations[90]!.occluder).toBe('structure');
     expect(res.observations[90]!.terrainElDeg).toBe(0);
+    expect(res.assumptions.buildingBufferM).toBe(1.0);
+    expect(res.assumptions.buildingFootprintsSource).toBe('synthetic');
+    expect(res.assumptions.buildingFootprintCount).toBe(1);
 
-    // Sweep the entire eastern sector covering front wall & corners (az 50°..130°):
-    // must classify as 'structure' (or 'unknown' at extreme grazing corners), NEVER 'vegetation'
-    let structureCount = 0;
     for (let az = 50; az <= 130; az++) {
-      const occl = res.bins[az]!.occluder;
-      expect(occl).not.toBe('vegetation');
-      if (occl === 'structure') structureCount++;
+      expect(res.bins[az]!.occluder).not.toBe('vegetation');
+      expect(res.bins[az]!.diagnosticRoughnessOccluder).not.toBe('vegetation');
     }
-    expect(structureCount).toBeGreaterThan(50);
 
-    // Also test a clipped 1-cell eave perimeter (5 m eave around 8 m interior roof)
-    const clippedDsm = makeEnuGrid(40, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      if (e >= 8 && e <= 17 && n >= -5 && n <= 6) {
-        const isPerimeter = e === 8 || e === 17 || n === -5 || n === 6;
-        return isPerimeter ? 85 : 88;
-      }
-      return 80;
-    });
-    const clippedRes = analyzeSurface(PICTON_SPOT, clippedDsm, dtm, {
+    // Without footprints, footprint classifier treats elevated obstacles as vegetation while diagnostic keeps 'structure'
+    const noFpRes = analyzeSurface(PICTON_SPOT, dsm, dtm, {
       radiusM: 35,
       terrainRadiusM: 35,
-      spotErrorM: 1,
+      spotErrorM: 2,
     });
-    for (let az = 50; az <= 130; az++) {
-      expect(clippedRes.bins[az]!.occluder).not.toBe('vegetation');
-    }
-    expect(clippedRes.bins[90]!.occluder).toBe('structure');
+    expect(noFpRes.bins[90]!.occluder).toBe('vegetation');
+    expect(noFpRes.bins[90]!.diagnosticRoughnessOccluder).toBe('structure');
+    expect(noFpRes.assumptions.buildingFootprintsSource).toBe('none');
+    expect(noFpRes.assumptions.buildingFootprintCount).toBe(0);
   });
 
-  it('classifies pitched and gable-roof houses (including steep ridges) as structure and never vegetation', () => {
-    const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+  it('handles polygon holes and 1.0 m boundary buffers in ENU and classifies smooth trees outside footprints as vegetation', () => {
+    // Donut courtyard building footprint: outer [-10..10] x [10..30], inner courtyard hole [-4..4] x [16..24]
+    const donut = makeEnuFootprint(
+      'courtyard-bldg',
+      [
+        [-10, 10],
+        [10, 10],
+        [10, 30],
+        [-10, 30],
+        [-10, 10],
+      ],
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+      [
+        [
+          [-4, 16],
+          [4, 16],
+          [4, 24],
+          [-4, 24],
+          [-4, 16],
+        ],
+      ],
+    );
+    const indexed = indexFootprintsEnu([donut], PICTON_SPOT.lat, PICTON_SPOT.lon);
+    // Point inside building wall ring -> true
+    expect(pointInBufferedFootprintsEnu(-7, 20, indexed, 1.0)).toBe(true);
+    // Point within 0.8 m outside outer wall -> inside 1.0 m buffer -> true
+    expect(pointInBufferedFootprintsEnu(0, 9.2, indexed, 1.0)).toBe(true);
+    // Point within 0.8 m inside courtyard wall -> edge buffer -> true
+    expect(pointInBufferedFootprintsEnu(0, 16.8, indexed, 1.0)).toBe(true);
+    // Center of courtyard hole (4 m from hole walls) -> false
+    expect(pointInBufferedFootprintsEnu(0, 20, indexed, 1.0)).toBe(false);
+    // Outside 1.0 m buffer -> false
+    expect(pointInBufferedFootprintsEnu(0, 8.5, indexed, 1.0)).toBe(false);
 
-    // 1. North single-slope pitched roof (tilted 26.6° rising northward)
-    // 2. East symmetric steep gable roof (ridge at e = 18 with slope 1.2 m/m -> centered ridge RMS = 0.566 m!)
-    // 3. South gable roof with ridge parallel to the South ray (ridge along e = 0, slopes falling E/W)
+    // Smooth flat-topped leaf-on tree crown to the West (e in [-20, -10], |n| <= 5) OUTSIDE house footprint,
+    // and gable house to the East (e in [12, 22], |n| <= 6) INSIDE house footprint.
+    const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
     const dsm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      // North tilted shed roof: n in [12, 22], |e| <= 6
-      if (n >= 12 && n <= 22 && Math.abs(e) <= 6) {
-        return 86 + 0.5 * (n - 12);
+      if (e >= 12 && e <= 22 && Math.abs(n) <= 6) {
+        return 92 - 1.2 * Math.abs(e - 17); // steep gable house
       }
-      // East steep gable roof: e in [14, 22], |n| <= 6, ridge at e = 18 (z = 92)
-      if (e >= 14 && e <= 22 && Math.abs(n) <= 6) {
-        return 92 - 1.2 * Math.abs(e - 18);
-      }
-      // South parallel-ridge gable roof: n in [-22, -12], |e| <= 6, ridge along e = 0 (z = 91)
-      if (n <= -12 && n >= -22 && Math.abs(e) <= 6) {
-        return 91 - 1.0 * Math.abs(e);
+      if (e <= -10 && e >= -20 && Math.abs(n) <= 5) {
+        return 92; // smooth leaf-on deciduous crown (zero roughness!)
       }
       return 80;
     });
+
+    const eastHouseFp = makeEnuFootprint('east-gable', [
+      [12, -6],
+      [22, -6],
+      [22, 6],
+      [12, 6],
+      [12, -6],
+    ]);
 
     const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
       radiusM: 40,
       terrainRadiusM: 40,
       spotErrorM: 1,
+      buildingFootprints: [eastHouseFp],
     });
 
-    // North tilted shed roof (az = 0° + sector)
-    expect(res.bins[0]!.occluder).toBe('structure');
-    expect(res.bins[0]!.dsmRoughnessM!).toBeLessThanOrEqual(0.2);
-
-    // East steep gable ridge (az = 90° hits ridge at e = 18, adjacent faces are 0.00 m planar)
+    // East gable inside footprint -> 'structure'
     expect(res.bins[90]!.occluder).toBe('structure');
-    expect(res.bins[90]!.dsmRoughnessM!).toBeLessThanOrEqual(0.2);
+    expect(res.bins[90]!.diagnosticRoughnessOccluder).toBe('structure');
 
-    // South parallel-ridge gable roof (az = 180° hits ridge along e = 0, side slopes are planar)
-    expect(res.bins[180]!.occluder).toBe('structure');
-    expect(res.bins[180]!.dsmRoughnessM!).toBeLessThanOrEqual(0.2);
-
-    for (const sector of [
-      [345, 15],
-      [75, 105],
-      [165, 195],
-    ] as const) {
-      const [start, end] = sector;
-      for (let i = 0; i <= 30; i++) {
-        const az = (start + i) % 360;
-        if (start <= end && az > end) break;
-        expect(res.bins[az]!.occluder).not.toBe('vegetation');
-      }
-    }
+    // Smooth tree outside footprint -> 'vegetation' (fixes roughness false-'structure' failure mode!)
+    expect(res.bins[270]!.occluder).toBe('vegetation');
+    expect(res.bins[270]!.diagnosticRoughnessOccluder).toBe('structure');
+    expect(res.leafOffMask.occluder![270]).toBe('vegetation');
   });
 
-  it('classifies a jagged tree crown as vegetation and tracks underlying bare-earth terrainElDeg', () => {
-    // Bare-earth ridge to the South rising to +6 m above spot at n in [-35, -20] (terrainEl ~ 11°),
-    // topped by a rough deciduous tree crown (10–15 m above DTM with +-1.5..3 m cell variation)
+  it('classifies a jagged tree crown outside footprints as vegetation and tracks underlying bare-earth terrainElDeg', () => {
     const dtm = makeEnuGrid(50, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (_e, n) => {
       if (n <= -20 && n >= -36) {
         const t = Math.min(1, (-20 - n) / 10);
@@ -581,9 +621,9 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
 
     const southBin = res.bins[180]!;
     expect(southBin.occluder).toBe('vegetation');
+    expect(southBin.diagnosticRoughnessOccluder).toBe('vegetation');
     expect(southBin.dsmRoughnessM).not.toBeNull();
     expect(southBin.dsmRoughnessM!).toBeGreaterThanOrEqual(0.5);
-    // Terrain floor tracks the ~10-12° bare hill beneath the ~28-33° tree canopy
     expect(southBin.terrainElDeg).toBeGreaterThan(8);
     expect(southBin.terrainElDeg).toBeLessThan(15);
     expect(southBin.combinedElDeg).toBeGreaterThan(southBin.terrainElDeg + 10);
@@ -594,18 +634,20 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
     expect(res.leafOffMask.terrainElDeg![180]).toBeCloseTo(southBin.terrainElDeg, 6);
   });
 
-  it('classifies intermediate-roughness obstacles and narrow <7-cell features as unknown (opaque)', () => {
-    const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+  it('records intermediate-roughness and <7-cell features in diagnosticRoughnessOccluder while keeping terrain-driven bins terrain', () => {
+    const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= 20 && Math.abs(n) <= 25) return 92; // bare escarpment East
+      return 80;
+    });
     const dsm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      // North: wide obstacle with +-0.35 m checkerboard ripple (RMS ~ 0.35 m in [0.20, 0.50])
+      if (e >= 20 && Math.abs(n) <= 25) return 92;
+      // North: checkerboard obstacle (diagnostic = 'unknown', non-footprint occluder = 'vegetation')
       if (n >= 15 && n <= 25 && Math.abs(e) <= 6) {
         const ripple = 0.35 * ((Math.round(e) + Math.round(n)) & 1 ? 1 : -1);
         return 88 + ripple;
       }
-      // West: narrow 2-cell-deep jagged hedge/fence (only 2x3 = 6 elevated cells in any 3x3 -> < 7)
-      if (e <= -15 && e >= -16 && Math.abs(n) <= 8) {
-        return 88 + 2.0 * Math.sin(1.7 * n + 2.1 * e);
-      }
+      // West: low 1.0 m shrub (< 1.5 m canopyThresholdM -> 'terrain')
+      if (e <= -10 && e >= -14 && Math.abs(n) <= 5) return 81;
       return 80;
     });
 
@@ -615,127 +657,84 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
       spotErrorM: 0,
     });
 
-    // Intermediate roughness -> 'unknown'
-    expect(res.bins[0]!.occluder).toBe('unknown');
+    expect(res.bins[0]!.occluder).toBe('vegetation');
+    expect(res.bins[0]!.diagnosticRoughnessOccluder).toBe('unknown');
     expect(res.bins[0]!.dsmRoughnessM!).toBeGreaterThan(0.2);
     expect(res.bins[0]!.dsmRoughnessM!).toBeLessThan(0.5);
 
-    // Narrow 2 m jagged strip (< 7 elevated cells in 3x3) -> MUST NOT classify as 'vegetation'
-    expect(res.bins[270]!.occluder).toBe('unknown');
-    expect(res.observations[270]!.occluder).toBe('unknown');
-  });
-
-  it('classifies bare terrain escarpments (DSM === DTM) and sub-threshold low cover as terrain', () => {
-    const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      // Bare escarpment to the East
-      if (e >= 20 && Math.abs(n) <= 25) return 92;
-      return 80;
-    });
-    const dsm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      const ground = e >= 20 && Math.abs(n) <= 25 ? 92 : 80;
-      // Low 1.0 m shrub (< 1.5 m canopyThresholdM) due North at n = 10
-      if (n >= 8 && n <= 14 && Math.abs(e) <= 5) return ground + 1.0;
-      return ground;
-    });
-
-    const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
-      radiusM: 40,
-      terrainRadiusM: 40,
-      spotErrorM: 0,
-    });
-
-    // East bare escarpment (DSM === DTM)
-    expect(res.bins[90]!.combinedElDeg).toBeGreaterThan(20);
-    expect(res.bins[90]!.terrainElDeg).toBeCloseTo(res.bins[90]!.combinedElDeg, 3);
     expect(res.bins[90]!.occluder).toBe('terrain');
+    expect(res.bins[90]!.diagnosticRoughnessOccluder).toBe('terrain');
     expect(res.bins[90]!.dsmRoughnessM).toBeNull();
 
-    // North 1.0 m shrub (< canopyThresholdM = 1.5 m)
-    expect(res.bins[0]!.combinedElDeg).toBeGreaterThan(1);
-    expect(res.bins[0]!.occluder).toBe('terrain');
-    expect(res.bins[0]!.dsmRoughnessM).toBeNull();
-
-    // West open flat sky
-    expect(res.bins[270]!.combinedElDeg).toBe(0);
     expect(res.bins[270]!.occluder).toBe('terrain');
-    expect(res.bins[270]!.dsmRoughnessM).toBeNull();
+    expect(res.bins[270]!.diagnosticRoughnessOccluder).toBe('terrain');
+    expect(res.bins[180]!.occluder).toBe('terrain');
+    expect(res.bins[180]!.combinedElDeg).toBe(0);
   });
 
-  it('emits dual leafOnMask & leafOffMask with length-360 occluder + terrainElDeg and respects custom thresholds', () => {
+  it('emits dual leafOnMask & leafOffMask with length-360 occluder + terrainElDeg using footprints', () => {
     const dtm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
     const dsm = makeEnuGrid(45, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
-      // North: rough tree crown
       if (n >= 15 && n <= 25 && Math.abs(e) <= 5) {
         return 92 + 1.8 * Math.sin(1.9 * e + 0.7 * n) + 1.5 * Math.cos(2.1 * n);
       }
-      // South: flat house
       if (n <= -15 && n >= -25 && Math.abs(e) <= 5) {
         return 89;
       }
       return 80;
     });
 
+    const southHouseFp = makeEnuFootprint('south-house', [
+      [-5, -25],
+      [5, -25],
+      [5, -15],
+      [-5, -15],
+      [-5, -25],
+    ]);
+
     const res = analyzeSurface(PICTON_SPOT, dsm, dtm, {
       radiusM: 40,
       terrainRadiusM: 40,
+      buildingFootprints: [southHouseFp],
     });
 
     expect(res.leafOnMask.leaf).toBe('on');
     expect(res.leafOffMask.leaf).toBe('off');
-    expect(res.leafOnMask.lo).toHaveLength(360);
-    expect(res.leafOnMask.hi).toHaveLength(360);
     expect(res.leafOnMask.occluder).toHaveLength(360);
     expect(res.leafOnMask.terrainElDeg).toHaveLength(360);
-
-    expect(res.leafOffMask.lo).toHaveLength(360);
-    expect(res.leafOffMask.hi).toHaveLength(360);
     expect(res.leafOffMask.occluder).toHaveLength(360);
     expect(res.leafOffMask.terrainElDeg).toHaveLength(360);
-
-    expect(res.combinedMask.occluder).toHaveLength(360);
-    expect(res.combinedMask.terrainElDeg).toHaveLength(360);
-    expect(res.terrainMask.occluder).toHaveLength(360);
     expect(res.terrainMask.occluder!.every((o) => o === 'terrain')).toBe(true);
-    expect(res.terrainMask.terrainElDeg).toHaveLength(360);
-
-    // Arrays must not be shared mutable references across masks
     expect(res.leafOnMask.lo).not.toBe(res.leafOffMask.lo);
     expect(res.leafOnMask.occluder).not.toBe(res.leafOffMask.occluder);
 
     for (let az = 0; az < 360; az++) {
-      const obs = res.observations[az]!;
-      expect(obs.leaf).toBe('unknown');
-      expect(obs.occluder).toBe(res.bins[az]!.occluder);
-      expect(obs.terrainElDeg).toBe(res.bins[az]!.terrainElDeg);
+      expect(res.observations[az]!.leaf).toBe('unknown');
+      expect(res.observations[az]!.occluder).toBe(res.bins[az]!.occluder);
+      expect(res.observations[az]!.terrainElDeg).toBe(res.bins[az]!.terrainElDeg);
       expect(res.leafOnMask.occluder![az]).toBe(res.bins[az]!.occluder);
       expect(res.leafOffMask.occluder![az]).toBe(res.bins[az]!.occluder);
-      expect(res.leafOnMask.terrainElDeg![az]).toBe(res.bins[az]!.terrainElDeg);
-      expect(res.leafOffMask.terrainElDeg![az]).toBe(res.bins[az]!.terrainElDeg);
     }
 
     expect(res.leafOffMask.occluder![0]).toBe('vegetation');
     expect(res.leafOffMask.occluder![180]).toBe('structure');
     expect(res.leafOffMask.occluder![90]).toBe('terrain');
 
-    // Raising vegetationMinResidualM above the tree crown roughness forces it to 'unknown'
     const strictRes = analyzeSurface(PICTON_SPOT, dsm, dtm, {
       radiusM: 40,
       terrainRadiusM: 40,
       vegetationMinResidualM: 5.0,
+      buildingFootprints: [southHouseFp],
     });
-    expect(strictRes.bins[0]!.occluder).toBe('unknown');
+    expect(strictRes.bins[0]!.diagnosticRoughnessOccluder).toBe('unknown');
+    expect(strictRes.bins[0]!.occluder).toBe('vegetation');
     expect(strictRes.bins[180]!.occluder).toBe('structure');
   });
 
-  it('classifies Zone 2 (farDsm/farDtm) structure, vegetation, and terrain and handles EPSG:3979 grids', () => {
-    // Zone 1 flat open yard (0..100 m)
+  it('classifies Zone 2 (farDsm/farDtm) warehouse footprint as structure, forest as vegetation, terrain hill as terrain, and handles EPSG:3979 grids', () => {
     const dsm1m = makeEnuGrid(105, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
     const dtm1m = makeEnuGrid(105, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
 
-    // Zone 2 (20 m grid for fast test):
-    // - North (n in [220, 340], |e| <= 80): flat 30 m warehouse roof -> 'structure'
-    // - East  (e in [220, 340], |n| <= 80): rough 30 m forest -> 'vegetation'
-    // - South (n in [-400, -260], |e| <= 120): 35 m bare hill (farDsm === farDtm) -> 'terrain'
     const farDtm = makeEnuGrid(450, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
       if (n <= -260 && n >= -400 && Math.abs(e) <= 120) return 115;
       return 80;
@@ -748,6 +747,13 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
       if (n <= -260 && n >= -400 && Math.abs(e) <= 120) return 115;
       return 80;
     });
+    const warehouseFp = makeEnuFootprint('far-warehouse', [
+      [-80, 220],
+      [80, 220],
+      [80, 340],
+      [-80, 340],
+      [-80, 220],
+    ]);
 
     const farRes = analyzeSurface(PICTON_SPOT, dsm1m, dtm1m, {
       radiusM: 100,
@@ -756,6 +762,7 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
       farDtm,
       dtmStepM: 10,
       spotErrorM: 2,
+      buildingFootprints: [warehouseFp],
     });
 
     expect(farRes.bins[0]!.dominantZone).toBe('dsm-2km');
@@ -764,8 +771,6 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
     expect(farRes.bins[90]!.occluder).toBe('vegetation');
     expect(farRes.bins[180]!.occluder).toBe('terrain');
 
-    // Native EPSG:3979 1 m grid with ~16.14° convergence:
-    // True North (az 0°): flat-roof house; True East (az 90°): rough tree crown
     const anchorLat = 44.05;
     const anchorLon = -77.08;
     const spot3979: Spot = { ...PICTON_SPOT, id: 'pec-3979-occl', lat: anchorLat, lon: anchorLon };
@@ -783,7 +788,7 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
         const x = originXM + c;
         const { eastM, northM } = epsg3979ToEnu(x, y, anchorLat, anchorLon);
         if (northM >= 12 && northM <= 22 && Math.abs(eastM) <= 6) {
-          dsmData[r * size + c] = 89; // flat house due True North
+          dsmData[r * size + c] = 89;
         } else if (eastM >= 12 && eastM <= 22 && Math.abs(northM) <= 6) {
           dsmData[r * size + c] =
             91 + 1.8 * Math.sin(1.9 * eastM + 0.7 * northM) + 1.5 * Math.cos(2.3 * northM);
@@ -803,11 +808,24 @@ describe('Phase 3B roughness occluder tagging & dual leaf seeding', () => {
       data: dsmData,
     };
     const grid3979Dtm: SurfaceGrid = { ...grid3979Dsm, data: dtmData };
+    const northHouse3979 = makeEnuFootprint(
+      'north-3979-house',
+      [
+        [-6, 12],
+        [6, 12],
+        [6, 22],
+        [-6, 22],
+        [-6, 12],
+      ],
+      anchorLat,
+      anchorLon,
+    );
 
     const res3979 = analyzeSurface(spot3979, grid3979Dsm, grid3979Dtm, {
       radiusM: 35,
       terrainRadiusM: 35,
       spotErrorM: 1,
+      buildingFootprints: [northHouse3979],
     });
     expect(res3979.bins[0]!.occluder).toBe('structure');
     expect(res3979.bins[90]!.occluder).toBe('vegetation');

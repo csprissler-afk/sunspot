@@ -228,3 +228,53 @@ export function epsg3979ToEnu(
   const { latDeg, lonDeg } = epsg3979ToLatLon(xM, yM);
   return latLonToEnu(latDeg, lonDeg, anchorLat, anchorLon);
 }
+
+export type KnownPointOffsetInput =
+  | { mode: 'cartesian'; eastM: number; northM: number }
+  | { mode: 'polar'; distanceM: number; bearingDeg: number };
+
+/**
+ * Computes a target spot `(lat, lon)` and true-north ENU offset `(eastM, northM)`
+ * from a known geographic anchor point using either Cartesian `(eastM, northM)` metres
+ * or Polar `(distanceM, bearingDeg)` clockwise from true north.
+ */
+export function computePointFromKnownOffset(
+  anchorLat: number,
+  anchorLon: number,
+  offset: KnownPointOffsetInput,
+): { lat: number; lon: number; eastM: number; northM: number } {
+  if (!Number.isFinite(anchorLat) || anchorLat < -90 || anchorLat > 90) {
+    throw new Error(`Invalid anchorLat=${String(anchorLat)}; expected finite latitude in [-90, 90].`);
+  }
+  if (!Number.isFinite(anchorLon) || anchorLon < -180 || anchorLon > 180) {
+    throw new Error(`Invalid anchorLon=${String(anchorLon)}; expected finite longitude in [-180, 180].`);
+  }
+
+  let eastM: number;
+  let northM: number;
+  if (offset.mode === 'cartesian') {
+    if (!Number.isFinite(offset.eastM) || !Number.isFinite(offset.northM)) {
+      throw new Error('Cartesian offset requires finite eastM and northM values.');
+    }
+    eastM = offset.eastM;
+    northM = offset.northM;
+  } else {
+    if (!Number.isFinite(offset.distanceM) || offset.distanceM < 0) {
+      throw new Error(`Invalid polar distanceM=${String(offset.distanceM)}; expected finite number >= 0.`);
+    }
+    if (!Number.isFinite(offset.bearingDeg)) {
+      throw new Error(`Invalid polar bearingDeg=${String(offset.bearingDeg)}; expected finite degrees.`);
+    }
+    const rad = offset.bearingDeg * DEG2RAD;
+    eastM = offset.distanceM * Math.sin(rad);
+    northM = offset.distanceM * Math.cos(rad);
+  }
+
+  const { latDeg, lonDeg } = enuToLatLon(eastM, northM, anchorLat, anchorLon);
+  return {
+    lat: latDeg,
+    lon: lonDeg,
+    eastM: Number(eastM.toFixed(4)),
+    northM: Number(northM.toFixed(4)),
+  };
+}

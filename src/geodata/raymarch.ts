@@ -14,6 +14,7 @@ import {
 } from './crs.ts';
 import type {
   AzimuthHorizonBin,
+  BuildingFootprint,
   CanopyHeightSummary,
   DominantHorizonZone,
   LocalTerrainTilt,
@@ -33,6 +34,7 @@ const DEFAULT_H_EYE_M = 0.4;
 const DEFAULT_MIN_TERRAIN_DIST_M = 3.0;
 const DEFAULT_NEAR_CANOPY_MIN_M = 1.5;
 const DEFAULT_TILT_RADIUS_M = 5.0;
+export const DEFAULT_BUILDING_BUFFER_M = 1.0;
 export const DEFAULT_STRUCTURE_MAX_RESIDUAL_M = 0.2;
 export const DEFAULT_VEGETATION_MIN_RESIDUAL_M = 0.5;
 const MIN_ELEVATED_CELLS_FOR_CLASSIFICATION = 7;
@@ -685,8 +687,149 @@ type DsmPatchInspection = {
 
 type OccluderClassification = {
   occluder: OccluderKind;
+  diagnosticRoughnessOccluder: OccluderKind;
   dsmRoughnessM: number | null;
 };
+
+export type IndexedFootprintEnu = {
+  id: string;
+  rings: Array<Array<{ e: number; n: number }>>;
+  minE: number;
+  minN: number;
+  maxE: number;
+  maxN: number;
+};
+
+/**
+ * Projects WGS84 `BuildingFootprint` rings into true-north local ENU metres relative to
+ * `(anchorLat, anchorLon)` with precomputed bounding boxes for fast ray-march culling.
+ */
+export function indexFootprintsEnu(
+  footprints: readonly BuildingFootprint[],
+  anchorLat: number,
+  anchorLon: number,
+): IndexedFootprintEnu[] {
+  const indexed: IndexedFootprintEnu[] = [];
+  for (const fp of footprints) {
+    if (!fp.rings || fp.rings.length === 0) continue;
+    const ringsEnu: Array<Array<{ e: number; n: number }>> = [];
+    let minE = Infinity;
+    let minN = Infinity;
+    let maxE = -Infinity;
+    let maxN = -Infinity;
+
+    for (let rIdx = 0; rIdx < fp.rings.length; rIdx++) {
+      const ring = fp.rings[rIdx]!;
+      if (ring.length < 3) continue;
+      const pts: Array<{ e: number; n: number }> = [];
+      for (const pt of ring) {
+        const enu = latLonToEnu(pt.lat, pt.lon, anchorLat, anchorLon);
+        pts.push({ e: enu.eastM, n: enu.northM });
+        if (rIdx === 0) {
+          if (enu.eastM < minE) minE = enu.eastM;
+          if (enu.eastM > maxE) maxE = enu.eastM;
+          if (enu.northM < minN) minN = enu.northM;
+          if (enu.northM > maxN) maxN = enu.northM;
+        }
+      }
+      if (pts.length >= 3) ringsEnu.push(pts);
+    }
+
+    if (ringsEnu.length > 0 && Number.isFinite(minE)) {
+      indexed.push({ id: fp.id, rings: ringsEnu, minE, minN, maxE, maxN });
+    }
+  }
+  return indexed;
+}
+
+function pointInRingEnu(
+  e: number,
+  n: number,
+  ring: ReadonlyArray<{ e: number; n: number }>,
+): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const ei = ring[i]!.e;
+    const ni = ring[i]!.n;
+    const ej = ring[j]!.e;
+    const nj = ring[j]!.n;
+    const intersects =
+      ni > n !== nj > n &&
+      e < ((ej - ei) * (n - ni)) / (nj - ni) + ei;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function distSqPointToSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-12) {
+    return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const projX = ax + t * dx;
+  const projY = ay + t * dy;
+  return (px - projX) * (px - projX) + (py - projY) * (py - projY);
+}
+
+/**
+ * Returns `true` when `(eastM, northM)` lies inside any indexed building footprint polygon
+ * (outer ring minus interior holes) OR within `bufferM` Euclidean distance of any ring edge.
+ */
+export function pointInBufferedFootprintsEnu(
+  eastM: number,
+  northM: number,
+  indexedFootprints: readonly IndexedFootprintEnu[],
+  bufferM = DEFAULT_BUILDING_BUFFER_M,
+): boolean {
+  if (indexedFootprints.length === 0) return false;
+  const buf = Math.max(0, bufferM);
+  const bufSq = buf * buf + 1e-9;
+
+  for (const fp of indexedFootprints) {
+    if (
+      eastM < fp.minE - buf ||
+      eastM > fp.maxE + buf ||
+      northM < fp.minN - buf ||
+      northM > fp.maxN + buf
+    ) {
+      continue;
+    }
+
+    const outer = fp.rings[0]!;
+    if (pointInRingEnu(eastM, northM, outer)) {
+      let inHole = false;
+      for (let h = 1; h < fp.rings.length; h++) {
+        if (pointInRingEnu(eastM, northM, fp.rings[h]!)) {
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole) return true;
+    }
+
+    // Distance to any ring edge <= bufferM (also handles buffer === 0 boundary points)
+    for (const ring of fp.rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const a = ring[j]!;
+        const b = ring[i]!;
+        if (distSqPointToSegment(eastM, northM, a.e, a.n, b.e, b.n) <= bufSq) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 function gridsShareLayout(a: SurfaceGrid, b: SurfaceGrid): boolean {
   return (
@@ -939,7 +1082,7 @@ function resolveWinningHitCell(
   return sawValidGround ? { kind: 'terrain' } : { kind: 'unknown' };
 }
 
-function classifyElevatedHitOccluder(
+function classifyElevatedHitWithFootprints(
   dsm: SurfaceGrid,
   dtm: SurfaceGrid,
   dsmAnchor: SpotGridAnchor,
@@ -952,6 +1095,8 @@ function classifyElevatedHitOccluder(
   canopyThresholdM: number,
   structureMaxResidualM: number,
   vegetationMinResidualM: number,
+  indexedFootprints: readonly IndexedFootprintEnu[],
+  buildingBufferM: number,
 ): OccluderClassification {
   const resolved = resolveWinningHitCell(
     dsm,
@@ -963,11 +1108,67 @@ function classifyElevatedHitOccluder(
     hitNorthOff,
     canopyThresholdM,
   );
-  if (resolved.kind !== 'elevated') {
-    return { occluder: resolved.kind, dsmRoughnessM: null };
+  if (resolved.kind === 'terrain') {
+    return {
+      occluder: 'terrain',
+      diagnosticRoughnessOccluder: 'terrain',
+      dsmRoughnessM: null,
+    };
   }
 
-  const { col: colHit, row: rowHit, zHit } = resolved;
+  const insideFootprint = pointInBufferedFootprintsEnu(
+    hitEastOff,
+    hitNorthOff,
+    indexedFootprints,
+    buildingBufferM,
+  );
+
+  if (resolved.kind === 'unknown') {
+    return {
+      occluder: insideFootprint ? 'structure' : 'unknown',
+      diagnosticRoughnessOccluder: 'unknown',
+      dsmRoughnessM: null,
+    };
+  }
+
+  const diag = classifyElevatedRoughnessDiagnostic(
+    dsm,
+    dsmAnchor,
+    dtm,
+    dtmAnchor,
+    shareLayout,
+    resolved.col,
+    resolved.row,
+    resolved.zHit,
+    raySinAz,
+    rayCosAz,
+    canopyThresholdM,
+    structureMaxResidualM,
+    vegetationMinResidualM,
+  );
+
+  return {
+    occluder: insideFootprint ? 'structure' : 'vegetation',
+    diagnosticRoughnessOccluder: diag.occluder,
+    dsmRoughnessM: diag.dsmRoughnessM,
+  };
+}
+
+function classifyElevatedRoughnessDiagnostic(
+  dsm: SurfaceGrid,
+  dsmAnchor: SpotGridAnchor,
+  dtm: SurfaceGrid,
+  dtmAnchor: SpotGridAnchor,
+  shareLayout: boolean,
+  colHit: number,
+  rowHit: number,
+  zHit: number,
+  raySinAz: number,
+  rayCosAz: number,
+  canopyThresholdM: number,
+  structureMaxResidualM: number,
+  vegetationMinResidualM: number,
+): { occluder: OccluderKind; dsmRoughnessM: number | null } {
   const patchCache = new Map<string, DsmPatchInspection>();
   const getPatch = (c: number, r: number): DsmPatchInspection => {
     const key = `${c},${r}`;
@@ -1200,6 +1401,12 @@ export function analyzeSurface(
     structureMaxResidualM,
     options.vegetationMinResidualM ?? DEFAULT_VEGETATION_MIN_RESIDUAL_M,
   );
+  const buildingFootprints = options.buildingFootprints ?? [];
+  const buildingBufferM = Math.max(0, options.buildingBufferM ?? DEFAULT_BUILDING_BUFFER_M);
+  const buildingFootprintsSource =
+    options.buildingFootprintsSource ??
+    (buildingFootprints.length > 0 ? buildingFootprints[0]!.source : 'none');
+  const indexedFootprints = indexFootprintsEnu(buildingFootprints, spot.lat, spot.lon);
 
   const assumptions: SurfacePriorAssumptions = {
     assumedLeafOnCrownExtraM: Math.max(0, options.assumptions?.assumedLeafOnCrownExtraM ?? 0),
@@ -1586,9 +1793,13 @@ export function analyzeSurface(
       dominantZone === 'dtm-fallback' ||
       combinedEl <= tEl + 0.25
     ) {
-      classification = { occluder: 'terrain', dsmRoughnessM: null };
+      classification = {
+        occluder: 'terrain',
+        diagnosticRoughnessOccluder: 'terrain',
+        dsmRoughnessM: null,
+      };
     } else if (dominantZone === 'dsm-100m') {
-      classification = classifyElevatedHitOccluder(
+      classification = classifyElevatedHitWithFootprints(
         dsm,
         dtm,
         dsmAnchor,
@@ -1601,9 +1812,11 @@ export function analyzeSurface(
         canopyThresholdM,
         structureMaxResidualM,
         vegetationMinResidualM,
+        indexedFootprints,
+        buildingBufferM,
       );
     } else {
-      classification = classifyElevatedHitOccluder(
+      classification = classifyElevatedHitWithFootprints(
         farDsmEffective,
         farDtmEffective,
         farDsmAnchorEffective,
@@ -1616,6 +1829,8 @@ export function analyzeSurface(
         canopyThresholdM,
         structureMaxResidualM,
         vegetationMinResidualM,
+        indexedFootprints,
+        buildingBufferM,
       );
     }
 
@@ -1643,6 +1858,7 @@ export function analyzeSurface(
       obstacleHeightAboveSpotM,
       occluder: classification.occluder,
       dsmRoughnessM: classification.dsmRoughnessM,
+      diagnosticRoughnessOccluder: classification.diagnosticRoughnessOccluder,
     };
 
     const midDeg = 0.5 * (loDeg + hiDeg);
@@ -1774,6 +1990,9 @@ export function analyzeSurface(
       nearCanopyMinM,
       structureMaxResidualM,
       vegetationMinResidualM,
+      buildingBufferM,
+      buildingFootprintsSource,
+      buildingFootprintCount: buildingFootprints.length,
     },
   };
 }

@@ -19,6 +19,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { HorizonMask, Spot } from '../../contracts/types.ts';
 import type {
+  BuildingFootprintCollection,
   GroundTruthComparison,
   GroundTruthEntry,
   GroundTruthLightMeterReading,
@@ -30,10 +31,13 @@ import {
   REPORTS_DIR,
   loadGroundTruthEntries,
   loadTestSpots,
+  readBuildingFootprints,
   readSurfaceClip,
   saveGroundTruthEntries,
   saveUpdatedTestSpots,
+  upsertSpotWithOffset,
   type LoadedSpot,
+  type SpotPlacementMetadata,
 } from './io.ts';
 import type { StoredSpotMaskReport } from './generateSanityReport.ts';
 
@@ -68,6 +72,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
   masksBySpotId: Map<string, HorizonMask>;
   spotLabels: Map<string, string>;
   clips: ClipBundle | null;
+  buildings: BuildingFootprintCollection | null;
 }> {
   const geodata = await import('../../src/geodata/index.ts');
   const loadedSpots = loadTestSpots();
@@ -75,6 +80,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
   const masksBySpotId = new Map<string, HorizonMask>();
   const spotLabels = new Map<string, string>();
   const clips = tryLoadClips();
+  const buildings = readBuildingFootprints();
 
   for (const s of loadedSpots) {
     spotLabels.set(s.id, s.label);
@@ -94,6 +100,9 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
       const analysis = geodata.analyzeSurface(s, clips.dsm1m, clips.dtm1m, {
         farDsm: clips.dsm2m,
         farDtm: clips.dtm2m,
+        buildingFootprints: buildings?.footprints,
+        buildingBufferM: 1.0,
+        buildingFootprintsSource: buildings?.source ?? 'none',
       });
       spotsById.set(s.id, {
         ...s,
@@ -109,7 +118,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
     }
   }
 
-  return { loadedSpots, spotsById, masksBySpotId, spotLabels, clips };
+  return { loadedSpots, spotsById, masksBySpotId, spotLabels, clips, buildings };
 }
 
 function escapeHtml(s: string): string {
@@ -137,11 +146,29 @@ function fmtDeg(v: number | null): string {
   return `${v > 0 ? '+' : ''}${v.toFixed(2)}°`;
 }
 
+type InteractiveMapFootprint = {
+  id: string;
+  label: string;
+  source: string;
+  ringsEnu: Array<Array<{ eastM: number; northM: number }>>;
+};
+
+type InteractiveMapAnchor = {
+  id: string;
+  label: string;
+  relEastM: number;
+  relNorthM: number;
+  lat: number;
+  lon: number;
+};
+
 type InteractiveMapPayload = {
   available: boolean;
   spanM: number;
   halfSpanM: number;
   cells: Array<{ eastM: number; northM: number; chmM: number | null }>;
+  footprints: InteractiveMapFootprint[];
+  anchors: InteractiveMapAnchor[];
   spots: Array<{
     id: string;
     label: string;
@@ -160,14 +187,29 @@ type InteractiveMapPayload = {
   }>;
 };
 
+function cornerCardinalTag(de: number, dn: number): string {
+  const ns = dn >= 0 ? 'N' : 'S';
+  const ew = de >= 0 ? 'E' : 'W';
+  return `${ns}${ew}`;
+}
+
 async function buildInteractiveMapPayload(
   loadedSpots: readonly LoadedSpot[],
   clips: ClipBundle | null,
+  buildings: BuildingFootprintCollection | null,
   centerLat: number,
   centerLon: number,
 ): Promise<InteractiveMapPayload> {
   if (!clips) {
-    return { available: false, spanM: 40, halfSpanM: 20, cells: [], spots: [] };
+    return {
+      available: false,
+      spanM: 40,
+      halfSpanM: 20,
+      cells: [],
+      footprints: [],
+      anchors: [],
+      spots: [],
+    };
   }
   const geodata = await import('../../src/geodata/index.ts');
   const spanM = 40;
@@ -191,6 +233,85 @@ async function buildInteractiveMapPayload(
       const zT = geodata.sampleSurfaceAtEnuOffset(clips.dtm1m, dtmCenterAnchor, eastM, northM);
       const chmM = zS !== null && zT !== null ? Number(Math.max(0, zS - zT).toFixed(2)) : null;
       cells.push({ eastM, northM, chmM });
+    }
+  }
+
+  const footprints: InteractiveMapFootprint[] = [];
+  const anchors: InteractiveMapAnchor[] = [];
+  const nearClipM = 60;
+  for (const fp of buildings?.footprints ?? []) {
+    if (!fp.rings || fp.rings.length === 0) continue;
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    let sumE = 0;
+    let sumN = 0;
+    let outerPtsCount = 0;
+
+    const ringsEnu = fp.rings.map((ring, rIdx) =>
+      ring.map((pt) => {
+        const enu = geodata.latLonToEnu(pt.lat, pt.lon, centerLat, centerLon);
+        const eastM = Number(enu.eastM.toFixed(2));
+        const northM = Number(enu.northM.toFixed(2));
+        if (rIdx === 0) {
+          if (eastM < minE) minE = eastM;
+          if (eastM > maxE) maxE = eastM;
+          if (northM < minN) minN = northM;
+          if (northM > maxN) maxN = northM;
+          sumE += eastM;
+          sumN += northM;
+          outerPtsCount++;
+        }
+        return { eastM, northM };
+      }),
+    );
+
+    if (
+      outerPtsCount < 3 ||
+      maxE < -nearClipM ||
+      minE > nearClipM ||
+      maxN < -nearClipM ||
+      minN > nearClipM
+    ) {
+      continue;
+    }
+
+    const bldgLabel = `Bldg ${footprints.length + 1}`;
+    footprints.push({
+      id: fp.id,
+      label: bldgLabel,
+      source: fp.source,
+      ringsEnu,
+    });
+
+    const outerLatLon = fp.rings[0]!;
+    const outerEnu = ringsEnu[0]!;
+    const centE = sumE / outerPtsCount;
+    const centN = sumN / outerPtsCount;
+    let cornerNum = 0;
+    for (let i = 0; i < outerLatLon.length; i++) {
+      const pt = outerLatLon[i]!;
+      const enu = outerEnu[i]!;
+      // Skip duplicate closing vertex
+      if (
+        i === outerLatLon.length - 1 &&
+        Math.abs(pt.lat - outerLatLon[0]!.lat) < 1e-8 &&
+        Math.abs(pt.lon - outerLatLon[0]!.lon) < 1e-8
+      ) {
+        continue;
+      }
+      if (Math.abs(enu.eastM) > 40 || Math.abs(enu.northM) > 40) continue;
+      cornerNum++;
+      const dir = cornerCardinalTag(enu.eastM - centE, enu.northM - centN);
+      anchors.push({
+        id: `${fp.id}-c${cornerNum}`,
+        label: `${bldgLabel} corner ${cornerNum} (${dir}, ΔE=${enu.eastM >= 0 ? '+' : ''}${enu.eastM.toFixed(1)}, ΔN=${enu.northM >= 0 ? '+' : ''}${enu.northM.toFixed(1)} m)`,
+        relEastM: enu.eastM,
+        relNorthM: enu.northM,
+        lat: pt.lat,
+        lon: pt.lon,
+      });
     }
   }
 
@@ -219,7 +340,7 @@ async function buildInteractiveMapPayload(
     };
   });
 
-  return { available: true, spanM, halfSpanM, cells, spots };
+  return { available: true, spanM, halfSpanM, cells, footprints, anchors, spots };
 }
 
 function renderLocalHtmlPage(
@@ -295,6 +416,11 @@ function renderLocalHtmlPage(
     .actions-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
     .legend-row { display: flex; flex-wrap: wrap; gap: 0.65rem; font-size: 0.82rem; margin-top: 0.5rem; }
     .swatch { display: inline-block; width: 14px; height: 12px; border: 1px solid #000; vertical-align: middle; margin-right: 4px; }
+    .offset-box { border: 1.5px solid #0072B2; background: #f4f8fb; padding: 0.75rem; margin-top: 0.75rem; }
+    .offset-box h3 { font-size: 0.98rem; margin: 0 0 0.5rem; }
+    .offset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.5rem; }
+    .offset-preview { font-size: 0.85rem; margin-top: 0.5rem; padding: 0.4rem 0.5rem; background: #fff; border: 1px solid #000; }
+    .corner-dot { cursor: pointer; }
   </style>
 </head>
 <body>
@@ -318,6 +444,8 @@ function renderLocalHtmlPage(
                 <span><span class="swatch" style="background:#009E73"></span>10–15 m</span>
                 <span><span class="swatch" style="background:#D55E00"></span>15–22 m</span>
                 <span><span class="swatch" style="background:#003B5C"></span>≥ 22 m</span>
+                <span><span class="swatch" style="background:rgba(196,60,57,0.28); border:1.5px solid #9e1f1c;"></span>Building footprint (+1 m buffer)</span>
+                <span><span class="swatch" style="background:#0072B2; border-radius:50%;"></span>Corner / offset anchor</span>
               </div>
             </div>
             <div>
@@ -333,6 +461,75 @@ function renderLocalHtmlPage(
                   <button type="submit" class="accent">Save Spot Positions to test-spots.json</button>
                   <button type="button" class="secondary" id="snapAllBtn">Snap All to Low Corridor</button>
                   <button type="button" class="secondary" id="resetAllBtn">Reset All to Original GPS</button>
+                </div>
+              </form>
+              <form method="POST" action="/spots/place-offset" id="placeOffsetForm" class="offset-box">
+                <h3>Offset from known point</h3>
+                <div class="offset-grid">
+                  <label>
+                    Target spot
+                    <select name="targetSpotId" id="offsetTargetSpot">
+                      ${optsHtml}
+                      <option value="__new__">+ New spot ID...</option>
+                    </select>
+                  </label>
+                  <label id="newSpotIdWrap" style="display:none;">
+                    New spot ID
+                    <input type="text" name="newSpotId" id="newSpotIdInput" placeholder="e.g. patio-edge" />
+                  </label>
+                  <label>
+                    Label (optional)
+                    <input type="text" name="newSpotLabel" id="newSpotLabelInput" placeholder="Keep existing or set label" />
+                  </label>
+                  <label>
+                    Anchor source
+                    <select name="anchorMode" id="anchorModeSelect">
+                      <option value="corner">Building corner</option>
+                      <option value="map">Pick anchor on map</option>
+                      <option value="manual">Manual lat/lon</option>
+                    </select>
+                  </label>
+                  <label id="cornerAnchorWrap">
+                    Building corner anchor
+                    <select name="cornerId" id="cornerAnchorSelect"></select>
+                  </label>
+                  <label id="manualLatWrap" style="display:none;">
+                    Anchor lat (deg)
+                    <input type="number" step="0.000001" name="manualLat" id="manualLatInput" placeholder="45.xxxxxx" />
+                  </label>
+                  <label id="manualLonWrap" style="display:none;">
+                    Anchor lon (deg)
+                    <input type="number" step="0.000001" name="manualLon" id="manualLonInput" placeholder="-75.xxxxxx" />
+                  </label>
+                  <label>
+                    Offset mode
+                    <select name="offsetMode" id="offsetModeSelect">
+                      <option value="cartesian">Cartesian (ΔE / ΔN m)</option>
+                      <option value="polar">Polar (Distance / Bearing)</option>
+                    </select>
+                  </label>
+                  <label id="cartEastWrap">
+                    Offset East ΔE (m)
+                    <input type="number" step="0.1" name="offsetEastM" id="offsetEastInput" value="0" />
+                  </label>
+                  <label id="cartNorthWrap">
+                    Offset North ΔN (m)
+                    <input type="number" step="0.1" name="offsetNorthM" id="offsetNorthInput" value="-2" />
+                  </label>
+                  <label id="polarDistWrap" style="display:none;">
+                    Distance (m)
+                    <input type="number" step="0.1" min="0" name="offsetDistanceM" id="offsetDistanceInput" value="2" />
+                  </label>
+                  <label id="polarBearingWrap" style="display:none;">
+                    Bearing (° CW from N)
+                    <input type="number" step="1" name="offsetBearingDeg" id="offsetBearingInput" value="180" />
+                  </label>
+                </div>
+                <input type="hidden" name="anchorRelEastM" id="anchorRelEastInput" value="0" />
+                <input type="hidden" name="anchorRelNorthM" id="anchorRelNorthInput" value="0" />
+                <div class="offset-preview" id="offsetPreviewText">Select an anchor corner or click on the map to preview offset placement.</div>
+                <div class="actions-row">
+                  <button type="submit">Place / Update spot by offset</button>
                 </div>
               </form>
             </div>
@@ -470,14 +667,183 @@ function renderLocalHtmlPage(
       baseGroup.appendChild(el('text', { x: padL - 4, y: toY(m) + 3, 'text-anchor': 'end', 'font-size': 10, fill: '#000' }, (m > 0 ? '+' + m : m)));
     }
     baseGroup.appendChild(el('rect', { x: padL, y: padT, width: mapPx, height: mapPx, fill: 'none', stroke: '#000', 'stroke-width': 1.8 }));
+    // Building footprints (+1 m buffer) clipped to the 40x40 m viewport
+    const defs = el('defs');
+    const clip = el('clipPath', { id: 'serveCanopyClip' });
+    clip.appendChild(el('rect', { x: padL, y: padT, width: mapPx, height: mapPx }));
+    defs.appendChild(clip);
+    baseGroup.appendChild(defs);
+
+    const fpGroup = el('g', { 'clip-path': 'url(#serveCanopyClip)' });
+    for (const fp of MAP_DATA.footprints || []) {
+      const pathParts = [];
+      for (const ring of fp.ringsEnu || []) {
+        if (!ring || ring.length < 3) continue;
+        pathParts.push(
+          ring
+            .map((pt, idx) => (idx === 0 ? 'M' : 'L') + toX(pt.eastM).toFixed(1) + ',' + toY(pt.northM).toFixed(1))
+            .join(' ') + ' Z',
+        );
+      }
+      if (pathParts.length === 0) continue;
+      const d = pathParts.join(' ');
+      // 1 m exclusion buffer halo (radius 1 m = 2*pxPerM stroke-width)
+      fpGroup.appendChild(el('path', {
+        d,
+        fill: 'none',
+        stroke: '#9e1f1c',
+        'stroke-opacity': 0.35,
+        'stroke-width': (2 * pxPerM).toFixed(1),
+        'stroke-linejoin': 'round',
+        'fill-rule': 'evenodd',
+      }));
+      const poly = el('path', {
+        d,
+        fill: 'rgba(196,60,57,0.28)',
+        stroke: '#9e1f1c',
+        'stroke-width': 1.8,
+        'fill-rule': 'evenodd',
+      });
+      poly.appendChild(el('title', {}, fp.label + ' (' + fp.source + ')'));
+      fpGroup.appendChild(poly);
+    }
+    baseGroup.appendChild(fpGroup);
+
     // North arrow & 10 m scale bar
     baseGroup.appendChild(el('text', { x: padL + mapPx - 14, y: padT + 16, 'font-size': 12, 'font-weight': 700, fill: '#000', stroke: '#fff', 'stroke-width': 3, 'paint-order': 'stroke' }, 'N ↑'));
     baseGroup.appendChild(el('rect', { x: padL + 8, y: padT + mapPx - 14, width: 10 * pxPerM, height: 5, fill: '#000', stroke: '#fff', 'stroke-width': 1 }));
     baseGroup.appendChild(el('text', { x: padL + 8, y: padT + mapPx - 18, 'font-size': 10, 'font-weight': 700, fill: '#000', stroke: '#fff', 'stroke-width': 3, 'paint-order': 'stroke' }, '10 m'));
     svg.appendChild(baseGroup);
 
+    const anchorGroup = el('g', { 'clip-path': 'url(#serveCanopyClip)' });
+    svg.appendChild(anchorGroup);
+
     const overlayGroup = el('g');
     svg.appendChild(overlayGroup);
+
+    // Offset form references & helpers
+    const targetSpotSel = document.getElementById('offsetTargetSpot');
+    const newSpotIdWrap = document.getElementById('newSpotIdWrap');
+    const anchorModeSel = document.getElementById('anchorModeSelect');
+    const cornerAnchorWrap = document.getElementById('cornerAnchorWrap');
+    const cornerAnchorSel = document.getElementById('cornerAnchorSelect');
+    const manualLatWrap = document.getElementById('manualLatWrap');
+    const manualLonWrap = document.getElementById('manualLonWrap');
+    const offsetModeSel = document.getElementById('offsetModeSelect');
+    const cartEastWrap = document.getElementById('cartEastWrap');
+    const cartNorthWrap = document.getElementById('cartNorthWrap');
+    const polarDistWrap = document.getElementById('polarDistWrap');
+    const polarBearingWrap = document.getElementById('polarBearingWrap');
+    const offsetEastInput = document.getElementById('offsetEastInput');
+    const offsetNorthInput = document.getElementById('offsetNorthInput');
+    const offsetDistInput = document.getElementById('offsetDistanceInput');
+    const offsetBearingInput = document.getElementById('offsetBearingInput');
+    const anchorRelEastInput = document.getElementById('anchorRelEastInput');
+    const anchorRelNorthInput = document.getElementById('anchorRelNorthInput');
+    const offsetPreviewText = document.getElementById('offsetPreviewText');
+
+    for (const anc of MAP_DATA.anchors || []) {
+      const opt = document.createElement('option');
+      opt.value = anc.id;
+      opt.textContent = anc.label;
+      cornerAnchorSel.appendChild(opt);
+    }
+    if ((MAP_DATA.anchors || []).length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(No nearby building corners found)';
+      cornerAnchorSel.appendChild(opt);
+      anchorModeSel.value = 'map';
+    } else {
+      const firstAnc = MAP_DATA.anchors[0];
+      anchorRelEastInput.value = String(firstAnc.relEastM);
+      anchorRelNorthInput.value = String(firstAnc.relNorthM);
+    }
+
+    for (const anc of MAP_DATA.anchors || []) {
+      const dot = el('circle', {
+        cx: toX(anc.relEastM).toFixed(1),
+        cy: toY(anc.relNorthM).toFixed(1),
+        r: 4.5,
+        fill: '#0072B2',
+        stroke: '#fff',
+        'stroke-width': 1.4,
+        class: 'corner-dot',
+      });
+      dot.appendChild(el('title', {}, anc.label));
+      dot.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        anchorModeSel.value = 'corner';
+        cornerAnchorSel.value = anc.id;
+        anchorRelEastInput.value = String(anc.relEastM);
+        anchorRelNorthInput.value = String(anc.relNorthM);
+        syncOffsetUiState();
+      });
+      anchorGroup.appendChild(dot);
+    }
+
+    function computeOffsetDelta() {
+      if (offsetModeSel.value === 'polar') {
+        const d = Number(offsetDistInput.value);
+        const brg = Number(offsetBearingInput.value);
+        if (!Number.isFinite(d) || d < 0 || !Number.isFinite(brg)) return null;
+        const rad = (brg * Math.PI) / 180;
+        return { dE: d * Math.sin(rad), dN: d * Math.cos(rad) };
+      }
+      const dE = Number(offsetEastInput.value);
+      const dN = Number(offsetNorthInput.value);
+      if (!Number.isFinite(dE) || !Number.isFinite(dN)) return null;
+      return { dE, dN };
+    }
+
+    function getActiveAnchorEnu() {
+      const mode = anchorModeSel.value;
+      if (mode === 'corner') {
+        const anc = (MAP_DATA.anchors || []).find((a) => a.id === cornerAnchorSel.value);
+        return anc ? { eastM: anc.relEastM, northM: anc.relNorthM, label: anc.label } : null;
+      }
+      if (mode === 'map') {
+        const eastM = Number(anchorRelEastInput.value);
+        const northM = Number(anchorRelNorthInput.value);
+        if (!Number.isFinite(eastM) || !Number.isFinite(northM)) return null;
+        return { eastM, northM, label: 'map pick (' + (eastM >= 0 ? '+' : '') + eastM.toFixed(1) + ' E, ' + (northM >= 0 ? '+' : '') + northM.toFixed(1) + ' N m)' };
+      }
+      return null;
+    }
+
+    function syncOffsetUiState() {
+      const isNew = targetSpotSel.value === '__new__';
+      newSpotIdWrap.style.display = isNew ? 'flex' : 'none';
+      const aMode = anchorModeSel.value;
+      cornerAnchorWrap.style.display = aMode === 'corner' ? 'flex' : 'none';
+      manualLatWrap.style.display = aMode === 'manual' ? 'flex' : 'none';
+      manualLonWrap.style.display = aMode === 'manual' ? 'flex' : 'none';
+      const isPolar = offsetModeSel.value === 'polar';
+      cartEastWrap.style.display = isPolar ? 'none' : 'flex';
+      cartNorthWrap.style.display = isPolar ? 'none' : 'flex';
+      polarDistWrap.style.display = isPolar ? 'flex' : 'none';
+      polarBearingWrap.style.display = isPolar ? 'flex' : 'none';
+
+      const anc = getActiveAnchorEnu();
+      const delta = computeOffsetDelta();
+      if (aMode === 'manual') {
+        offsetPreviewText.textContent = delta
+          ? 'Manual anchor + offset (ΔE=' + (delta.dE >= 0 ? '+' : '') + delta.dE.toFixed(2) + ' m, ΔN=' + (delta.dN >= 0 ? '+' : '') + delta.dN.toFixed(2) + ' m) will be solved server-side.'
+          : 'Enter valid anchor lat/lon and offset values.';
+      } else if (anc && delta) {
+        const te = anc.eastM + delta.dE;
+        const tn = anc.northM + delta.dN;
+        const inMap = Math.abs(te) <= MAP_DATA.halfSpanM && Math.abs(tn) <= MAP_DATA.halfSpanM;
+        const chm = inMap ? sampleChm(te, tn).toFixed(2) + ' m CHM' : 'outside 40×40 m map frame';
+        offsetPreviewText.textContent =
+          'Preview from ' + anc.label + ' → target (' + (te >= 0 ? '+' : '') + te.toFixed(2) + ' E, ' + (tn >= 0 ? '+' : '') + tn.toFixed(2) + ' N m; ' + chm + ')';
+      } else {
+        offsetPreviewText.textContent = aMode === 'map'
+          ? 'Click anywhere on the 40×40 m map to set the anchor point.'
+          : 'Select a building corner anchor to preview.';
+      }
+      renderOverlays();
+    }
 
     let dragSpotId = null;
 
@@ -553,6 +919,39 @@ function renderLocalHtmlPage(
         btnCell.appendChild(rstBtn);
         tbody.appendChild(tr);
       }
+
+      const anc = getActiveAnchorEnu();
+      const delta = computeOffsetDelta();
+      if (anc) {
+        const ax = toX(anc.eastM);
+        const ay = toY(anc.northM);
+        overlayGroup.appendChild(el('line', { x1: ax - 7, y1: ay, x2: ax + 7, y2: ay, stroke: '#0072B2', 'stroke-width': 2.2 }));
+        overlayGroup.appendChild(el('line', { x1: ax, y1: ay - 7, x2: ax, y2: ay + 7, stroke: '#0072B2', 'stroke-width': 2.2 }));
+        if (delta) {
+          const te = anc.eastM + delta.dE;
+          const tn = anc.northM + delta.dN;
+          const tx = toX(te);
+          const ty = toY(tn);
+          overlayGroup.appendChild(el('line', { x1: ax, y1: ay, x2: tx, y2: ty, stroke: '#0072B2', 'stroke-width': 2, 'stroke-dasharray': '4 3' }));
+          overlayGroup.appendChild(el('polygon', {
+            points: tx + ',' + (ty - 7) + ' ' + (tx + 7) + ',' + ty + ' ' + tx + ',' + (ty + 7) + ' ' + (tx - 7) + ',' + ty,
+            fill: '#D55E00',
+            stroke: '#000',
+            'stroke-width': 1.8,
+          }));
+          overlayGroup.appendChild(el('text', {
+            x: tx,
+            y: ty - 10,
+            'text-anchor': 'middle',
+            'font-size': 10,
+            'font-weight': 700,
+            fill: '#D55E00',
+            stroke: '#fff',
+            'stroke-width': 3,
+            'paint-order': 'stroke',
+          }, 'offset target'));
+        }
+      }
     }
 
     svg.addEventListener('pointermove', (ev) => {
@@ -594,7 +993,41 @@ function renderLocalHtmlPage(
       );
     });
 
-    renderOverlays();
+    svg.addEventListener('click', (ev) => {
+      if (anchorModeSel.value !== 'map') return;
+      const rect = svg.getBoundingClientRect();
+      const svgX = ((ev.clientX - rect.left) / rect.width) * 460;
+      const svgY = ((ev.clientY - rect.top) / rect.height) * 460;
+      const eM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromX(svgX) * 2) / 2).toFixed(2))));
+      const nM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromY(svgY) * 2) / 2).toFixed(2))));
+      anchorRelEastInput.value = String(eM);
+      anchorRelNorthInput.value = String(nM);
+      syncOffsetUiState();
+    });
+
+    cornerAnchorSel.addEventListener('change', () => {
+      const anc = (MAP_DATA.anchors || []).find((a) => a.id === cornerAnchorSel.value);
+      if (anc) {
+        anchorRelEastInput.value = String(anc.relEastM);
+        anchorRelNorthInput.value = String(anc.relNorthM);
+      }
+      syncOffsetUiState();
+    });
+
+    for (const ctrl of [
+      targetSpotSel,
+      anchorModeSel,
+      offsetModeSel,
+      offsetEastInput,
+      offsetNorthInput,
+      offsetDistInput,
+      offsetBearingInput,
+    ]) {
+      ctrl.addEventListener('input', syncOffsetUiState);
+      ctrl.addEventListener('change', syncOffsetUiState);
+    }
+
+    syncOffsetUiState();
   })();
   </script>
 </body>
@@ -755,6 +1188,7 @@ async function runServe(): Promise<void> {
     const mapPayload = await buildInteractiveMapPayload(
       state.loadedSpots,
       state.clips,
+      state.buildings,
       mapCenterLat,
       mapCenterLon,
     );
@@ -775,13 +1209,144 @@ async function runServe(): Promise<void> {
       return;
     }
 
-    if (req.method === 'POST' && (req.url === '/log' || req.url === '/spots')) {
+    if (
+      req.method === 'POST' &&
+      (req.url === '/log' || req.url === '/spots' || req.url === '/spots/place-offset')
+    ) {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         (async () => {
           const params = new URLSearchParams(body);
+          if (req.url === '/spots/place-offset') {
+            const targetSpotId = (params.get('targetSpotId') ?? '').trim();
+            const newSpotId = (params.get('newSpotId') ?? '').trim();
+            const newSpotLabel = (params.get('newSpotLabel') ?? '').trim();
+            const spotId = targetSpotId === '__new__' ? newSpotId : targetSpotId;
+            if (!spotId) {
+              throw new Error('Provide a target spot or non-empty new spot ID.');
+            }
+
+            const anchorModeRaw = params.get('anchorMode') ?? 'corner';
+            const anchorMode =
+              anchorModeRaw === 'manual' || anchorModeRaw === 'map' ? anchorModeRaw : 'corner';
+
+            let anchorLat: number;
+            let anchorLon: number;
+            let anchorSource: 'building-corner' | 'map-pick' | 'manual-latlon';
+            let anchorLabel: string | undefined;
+
+            if (anchorMode === 'corner') {
+              const cornerId = (params.get('cornerId') ?? '').trim();
+              const currentPayload = await buildInteractiveMapPayload(
+                state.loadedSpots,
+                state.clips,
+                state.buildings,
+                mapCenterLat,
+                mapCenterLon,
+              );
+              const matched = currentPayload.anchors.find((a) => a.id === cornerId);
+              if (matched) {
+                anchorLat = matched.lat;
+                anchorLon = matched.lon;
+                anchorLabel = matched.label;
+              } else {
+                const relE = Number(params.get('anchorRelEastM'));
+                const relN = Number(params.get('anchorRelNorthM'));
+                if (!Number.isFinite(relE) || !Number.isFinite(relN)) {
+                  throw new Error('Selected building corner not found.');
+                }
+                const ll = geodata.enuToLatLon(relE, relN, mapCenterLat, mapCenterLon);
+                anchorLat = ll.latDeg;
+                anchorLon = ll.lonDeg;
+              }
+              anchorSource = 'building-corner';
+            } else if (anchorMode === 'map') {
+              const relE = Number(params.get('anchorRelEastM'));
+              const relN = Number(params.get('anchorRelNorthM'));
+              if (!Number.isFinite(relE) || !Number.isFinite(relN)) {
+                throw new Error('Invalid map anchor coordinates.');
+              }
+              const ll = geodata.enuToLatLon(relE, relN, mapCenterLat, mapCenterLon);
+              anchorLat = ll.latDeg;
+              anchorLon = ll.lonDeg;
+              anchorLabel = `map pick (${relE >= 0 ? '+' : ''}${relE.toFixed(1)} E, ${relN >= 0 ? '+' : ''}${relN.toFixed(1)} N m)`;
+              anchorSource = 'map-pick';
+            } else {
+              const lat = Number(params.get('manualLat'));
+              const lon = Number(params.get('manualLon'));
+              if (
+                !Number.isFinite(lat) ||
+                !Number.isFinite(lon) ||
+                lat < -90 ||
+                lat > 90 ||
+                lon < -180 ||
+                lon > 180
+              ) {
+                throw new Error('Manual anchor lat/lon must be finite valid WGS84 degrees.');
+              }
+              anchorLat = lat;
+              anchorLon = lon;
+              anchorLabel = 'manual lat/lon';
+              anchorSource = 'manual-latlon';
+            }
+
+            const offsetModeRaw = params.get('offsetMode') ?? 'cartesian';
+            const offsetMode = offsetModeRaw === 'polar' ? 'polar' : 'cartesian';
+            const offsetInput =
+              offsetMode === 'polar'
+                ? ({
+                    mode: 'polar',
+                    distanceM: Number(params.get('offsetDistanceM')),
+                    bearingDeg: Number(params.get('offsetBearingDeg')),
+                  } as const)
+                : ({
+                    mode: 'cartesian',
+                    eastM: Number(params.get('offsetEastM')),
+                    northM: Number(params.get('offsetNorthM')),
+                  } as const);
+
+            const placed = geodata.computePointFromKnownOffset(anchorLat, anchorLon, offsetInput);
+            const existing = state.loadedSpots.find((s) => s.id === spotId);
+            const placement: SpotPlacementMetadata = {
+              ...(anchorLabel ? { anchorLabel } : {}),
+              anchorLat,
+              anchorLon,
+              mode: offsetMode,
+              eastM: placed.eastM,
+              northM: placed.northM,
+              ...(offsetInput.mode === 'polar'
+                ? {
+                    distanceM: offsetInput.distanceM,
+                    bearingDeg: offsetInput.bearingDeg,
+                  }
+                : {}),
+            };
+
+            upsertSpotWithOffset({
+              id: spotId,
+              label: newSpotLabel || existing?.label || spotId,
+              lat: placed.lat,
+              lon: placed.lon,
+              placement,
+              tz: existing?.tz ?? 'America/Toronto',
+              ...(existing?.heightAboveGroundM !== undefined
+                ? { heightAboveGroundM: existing.heightAboveGroundM }
+                : {}),
+            });
+
+            const cachedMaskPath = path.join(REPORTS_DIR, `${spotId}.mask.json`);
+            if (fs.existsSync(cachedMaskPath)) fs.unlinkSync(cachedMaskPath);
+            state = await loadSpotsAndMasks(true);
+            const html = await getPageHtml(
+              `Placed "${spotId}" via ${anchorSource} offset (ΔE=${placed.eastM >= 0 ? '+' : ''}${placed.eastM.toFixed(2)} m, ΔN=${placed.northM >= 0 ? '+' : ''}${placed.northM.toFixed(2)} m) and recomputed masks.`,
+            );
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(html);
+            return;
+          }
+
           if (req.url === '/spots') {
             const rawPayload = params.get('payload');
             if (!rawPayload) throw new Error('Missing spot positions payload.');

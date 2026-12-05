@@ -1240,21 +1240,24 @@ describe('Independent Verification — Phase 3A Geodata', () => {
 
     // Build silent private coordinate fragment list in memory ONLY (never logged or printed)
     const spotsPath = resolve(process.cwd(), 'data/test-spots.json');
+    expect(existsSync(spotsPath)).toBe(true);
+    const parsedSpots = JSON.parse(readFileSync(spotsPath, 'utf8')) as {
+      spots?: Array<{
+        id: string;
+        lat: number;
+        lon: number;
+        originalLat?: number;
+        originalLon?: number;
+      }>;
+    };
+    const activeSpotIds = (parsedSpots.spots ?? []).map((s) => s.id);
+    expect(activeSpotIds.length).toBeGreaterThanOrEqual(2);
+
     const secretSubstrings: string[] = [];
-    if (existsSync(spotsPath)) {
-      const parsedSpots = JSON.parse(readFileSync(spotsPath, 'utf8')) as {
-        spots?: Array<{
-          lat: number;
-          lon: number;
-          originalLat?: number;
-          originalLon?: number;
-        }>;
-      };
-      for (const s of parsedSpots.spots ?? []) {
-        for (const v of [s.lat, s.lon, s.originalLat, s.originalLon]) {
-          if (typeof v !== 'number' || !Number.isFinite(v)) continue;
-          secretSubstrings.push(v.toFixed(3), v.toFixed(4), v.toFixed(5));
-        }
+    for (const s of parsedSpots.spots ?? []) {
+      for (const v of [s.lat, s.lon, s.originalLat, s.originalLon]) {
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        secretSubstrings.push(v.toFixed(3), v.toFixed(4), v.toFixed(5));
       }
     }
 
@@ -1262,7 +1265,7 @@ describe('Independent Verification — Phase 3A Geodata', () => {
     const svgAndMdFiles = reportFiles.filter(
       (f) => f.endsWith('.svg') || f.endsWith('.md'),
     );
-    expect(svgAndMdFiles.length).toBeGreaterThanOrEqual(8);
+    expect(svgAndMdFiles.length).toBeGreaterThanOrEqual(2 * activeSpotIds.length + 2);
     expect(reportFiles).toContain('canopy-map-40m.svg');
     expect(reportFiles).toContain('sanity-report.md');
     expect(reportFiles).toContain('sanity-summary.json');
@@ -1302,7 +1305,8 @@ describe('Independent Verification — Phase 3A Geodata', () => {
     const summary = JSON.parse(
       readFileSync(join(reportsDir, 'sanity-summary.json'), 'utf8'),
     ) as SanitySummaryRow[];
-    expect(summary).toHaveLength(3);
+    expect(summary).toHaveLength(activeSpotIds.length);
+    expect(summary.map((r) => r.spotId).sort()).toEqual([...activeSpotIds].sort());
 
     const terrainPeaks: Record<string, number> = {};
     for (const row of summary) {
@@ -1359,22 +1363,23 @@ describe('Independent Verification — Phase 3A Geodata', () => {
       terrainPeaks[row.spotId] = maxTerrain;
     }
 
-    // Key Glenora escarpment check: south-edge terrain-only peak ~6–9° (NOT 23°!) matching north-edge & middle
-    expect(terrainPeaks['south-edge']!).toBeGreaterThanOrEqual(6.0);
-    expect(terrainPeaks['south-edge']!).toBeLessThanOrEqual(9.0);
-    expect(terrainPeaks['north-edge']!).toBeGreaterThanOrEqual(6.0);
-    expect(terrainPeaks['north-edge']!).toBeLessThanOrEqual(9.0);
-    expect(terrainPeaks['middle']!).toBeGreaterThanOrEqual(6.0);
-    expect(terrainPeaks['middle']!).toBeLessThanOrEqual(9.0);
-    expect(
-      Math.abs(terrainPeaks['south-edge']! - terrainPeaks['north-edge']!),
-    ).toBeLessThanOrEqual(1.5);
-    expect(
-      Math.abs(terrainPeaks['south-edge']! - terrainPeaks['middle']!),
-    ).toBeLessThanOrEqual(1.5);
+    // Key Glenora escarpment check across all active spots: terrain-only peak ~6–9° and pairwise spread <= 1.5°
+    const peakEntries = activeSpotIds.map((id) => ({ id, peak: terrainPeaks[id]! }));
+    for (const entry of peakEntries) {
+      expect(entry.peak, `${entry.id} terrain peak`).toBeGreaterThanOrEqual(6.0);
+      expect(entry.peak, `${entry.id} terrain peak`).toBeLessThanOrEqual(9.0);
+    }
+    for (let i = 0; i < peakEntries.length; i++) {
+      for (let j = i + 1; j < peakEntries.length; j++) {
+        expect(
+          Math.abs(peakEntries[i]!.peak - peakEntries[j]!.peak),
+          `spread between ${peakEntries[i]!.id} and ${peakEntries[j]!.id}`,
+        ).toBeLessThanOrEqual(1.5);
+      }
+    }
 
     console.info(
-      `[verify 3A.4 liveReports] files=${reportFiles.length} coordLeaks=0 terrainPeaks(N/S/M)=${terrainPeaks['north-edge']!.toFixed(2)}/${terrainPeaks['south-edge']!.toFixed(2)}/${terrainPeaks['middle']!.toFixed(2)}deg`,
+      `[verify 3A.4 liveReports] spots=${activeSpotIds.length} files=${reportFiles.length} coordLeaks=0 terrainPeaks=${peakEntries.map((e) => `${e.id}:${e.peak.toFixed(2)}`).join('/')}deg`,
     );
   });
 
@@ -1393,6 +1398,7 @@ describe('Independent Verification — Phase 3A Geodata', () => {
       const src = readFileSync(join(geodataDir, file), 'utf8');
       expect(src, `${file} must not import node:*`).not.toMatch(/['"]node:/);
       expect(src, `${file} must not import geotiff`).not.toMatch(/\bgeotiff\b/);
+      expect(src, `${file} must not import hyparquet`).not.toMatch(/\bhyparquet\b/);
     }
 
     // Verify package.json dependencies vs devDependencies
@@ -1403,7 +1409,11 @@ describe('Independent Verification — Phase 3A Geodata', () => {
       devDependencies?: Record<string, string>;
     };
     expect(pkg.devDependencies?.geotiff).toBeDefined();
+    expect(pkg.devDependencies?.hyparquet).toBeDefined();
+    expect(pkg.devDependencies?.['hyparquet-compressors']).toBeDefined();
     expect(pkg.dependencies?.geotiff).toBeUndefined();
+    expect(pkg.dependencies?.hyparquet).toBeUndefined();
+    expect(pkg.dependencies?.['hyparquet-compressors']).toBeUndefined();
     expect(Object.keys(pkg.dependencies ?? {}).sort()).toEqual([
       '@photostructure/tz-lookup',
       'exifr',

@@ -98,7 +98,13 @@ export type ExifFreeCropPayload = {
   height: number;
 };
 
-export type BinSource = 'none' | 'lidar' | 'photo' | 'photo+lidar' | 'photo-override';
+export type BinSource =
+  | 'none'
+  | 'lidar'
+  | 'photo'
+  | 'photo+lidar'
+  | 'photo-override'
+  | 'skyscan';
 
 export type LeafMaskProvenanceCounts = {
   noneBins: number;
@@ -106,6 +112,7 @@ export type LeafMaskProvenanceCounts = {
   photoOnlyBins: number;
   photoAndLidarBins: number;
   photoOverrideBins: number;
+  skyScanBins: number;
 };
 
 export type MaskProvenance = {
@@ -117,8 +124,18 @@ export type MaskProvenance = {
   photoOnlyBins: number;
   photoAndLidarBins: number;
   photoOverrideBins: number;
+  skyScanBins: number;
   datasetLabel?: string;
   summary: string;
+};
+
+export type StructureAlignmentCheck = {
+  comparedBins: number;
+  medianAbsDiffDeg: number;
+  maxAbsDiffDeg: number;
+  medianSignedDiffDeg: number;
+  discrepancyThresholdDeg: number;
+  needsAlignmentCheck: boolean;
 };
 
 export type LidarPriorInput = {
@@ -165,6 +182,7 @@ export type AppliedMasksResult = {
   ignoredUnknownLeafCount: number;
   conflicts: MaskConflict[];
   provenance: MaskProvenance;
+  structureAlignmentCheck?: StructureAlignmentCheck;
 };
 
 export type UnnarrowedBinInfo = {
@@ -207,6 +225,7 @@ export type HorizonCoverageReport = {
   medianWidthDeg: number;
   worstWidthDeg: number;
   unnarrowedBins: UnnarrowedBinInfo[];
+  crossedBins?: number[];
   suggestedWindowsPlain: string[];
   seasonalAdvice: SeasonalPhotoAdvice;
 };
@@ -229,6 +248,7 @@ export type BuildSeasonViewModelOptions = {
   forceLeaf?: 'on' | 'off';
   clearnessRatioOverride?: number;
   provenance?: MaskProvenance;
+  structureAlignmentCheck?: StructureAlignmentCheck;
 };
 
 /** Growing-season + representative day view model powering the Result Card. */
@@ -258,9 +278,14 @@ export type SeasonViewModel = {
   effectiveSvfValue: number;
   effectiveSkyVisiblePct: number;
   hasLeafOffVegetationRange: boolean;
+  dayLeaf?: 'on' | 'off';
   daySeriesFiltered?: boolean[];
   daySeasonalAdvice: SeasonalPhotoAdvice;
   provenance?: MaskProvenance;
+  uses2022SurveyOnSunPath: boolean;
+  surveySunPathBinsCount: number;
+  surveyNoticeText?: string;
+  structureAlignmentCheck?: StructureAlignmentCheck;
   seasonHasUncertainty: boolean;
   dayHasUncertainty: boolean;
   coverage: HorizonCoverageReport;

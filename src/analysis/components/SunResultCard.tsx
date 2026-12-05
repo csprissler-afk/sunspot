@@ -26,6 +26,7 @@ export type SunResultCardProps = {
   geminiError?: string;
   onAddMorePhotos: () => void;
   onAdjustSpotTap: () => void;
+  onScanSkyline?: () => void;
   onStartOver: () => void;
   lidarPriorLabel?: string;
   lidarPriorError?: string;
@@ -283,6 +284,7 @@ export function SunResultCard({
   geminiError,
   onAddMorePhotos,
   onAdjustSpotTap,
+  onScanSkyline,
   onStartOver,
   lidarPriorLabel,
   lidarPriorError,
@@ -317,6 +319,7 @@ export function SunResultCard({
     Math.abs(viewModel.effectiveSvfValue - viewModel.svfValue) > 0.001;
 
   const provenance = viewModel.provenance;
+  const usedSkyScanOnly = (provenance?.skyScanBins ?? 0) > 0 && analyzedPhotos.length === 0;
   const seasonalAdviceText =
     coverage.seasonalAdvice.adviceText ||
     `Add a photo taken ${
@@ -330,8 +333,12 @@ export function SunResultCard({
   return (
     <section className="analysis-card" aria-label="Sun results">
       <div className="analysis-step-bar" aria-label="Progress">
-        <span className="analysis-step-pill analysis-step-pill-done">1. Photos ✓</span>
-        <span className="analysis-step-pill analysis-step-pill-done">2. Spot ✓</span>
+        <span className="analysis-step-pill analysis-step-pill-done">
+          {usedSkyScanOnly ? '1. Skyline scan ✓' : '1. Photos ✓'}
+        </span>
+        <span className="analysis-step-pill analysis-step-pill-done">
+          {usedSkyScanOnly ? '2. Tagged ✓' : '2. Spot ✓'}
+        </span>
         <span className="analysis-step-pill analysis-step-pill-active">3. Sun answer</span>
         {workerBusy && (
           <span role="status" style={{ fontSize: '0.85rem', fontWeight: 600 }}>
@@ -383,6 +390,51 @@ export function SunResultCard({
           </div>
         </div>
 
+        {viewModel.uses2022SurveyOnSunPath && viewModel.surveyNoticeText && (
+          <div
+            className="analysis-spot-box"
+            role="note"
+            style={{ marginTop: '0.6rem', marginBottom: 0, background: '#f7fbff' }}
+          >
+            <p style={{ margin: 0, fontWeight: 600 }}>
+              🛰 {viewModel.surveyNoticeText}
+            </p>
+            {onScanSkyline && (
+              <button
+                type="button"
+                className="analysis-btn analysis-btn-sun"
+                style={{ marginTop: '0.5rem' }}
+                onClick={onScanSkyline}
+              >
+                Scan skyline here
+              </button>
+            )}
+          </div>
+        )}
+
+        {viewModel.structureAlignmentCheck?.needsAlignmentCheck && (
+          <div
+            className="analysis-consent-box"
+            role="status"
+            style={{ marginTop: '0.6rem' }}
+          >
+            <p style={{ margin: 0, fontWeight: 600 }}>
+              🏠 Compass check: your skyline scan disagrees with the 2022 building outline by{' '}
+              {viewModel.structureAlignmentCheck.maxAbsDiffDeg.toFixed(0)}°. Try nudging the heading or re-scanning with 1-tap Sun Lock.
+            </p>
+            {onScanSkyline && (
+              <button
+                type="button"
+                className="analysis-btn analysis-btn-secondary"
+                style={{ marginTop: '0.5rem' }}
+                onClick={onScanSkyline}
+              >
+                Adjust skyline scan
+              </button>
+            )}
+          </div>
+        )}
+
         {!coverage.hasEnoughPhotos && (
           <div
             className="analysis-consent-box"
@@ -391,13 +443,24 @@ export function SunResultCard({
             <p style={{ margin: '0 0 0.5rem', fontWeight: 600 }}>
               📷 Want a tighter answer? {seasonalAdviceText}
             </p>
-            <button
-              type="button"
-              className="analysis-btn analysis-btn-sun"
-              onClick={onAddMorePhotos}
-            >
-              + Add more photos
-            </button>
+            <div className="analysis-actions">
+              {onScanSkyline && (
+                <button
+                  type="button"
+                  className="analysis-btn analysis-btn-sun"
+                  onClick={onScanSkyline}
+                >
+                  Scan skyline here
+                </button>
+              )}
+              <button
+                type="button"
+                className="analysis-btn analysis-btn-sun"
+                onClick={onAddMorePhotos}
+              >
+                + Add more photos
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -497,7 +560,9 @@ export function SunResultCard({
               </span>
               {viewModel.hasLeafOffVegetationRange && (
                 <span style={{ display: 'block', fontSize: '0.8rem', marginTop: '0.2rem', fontWeight: 600 }}>
-                  Bare-branch range: evergreen to deciduous
+                  {viewModel.dayLeaf === 'on'
+                    ? 'Bare-branch range: evergreen to bare branches'
+                    : 'Bare-branch range: evergreen to deciduous'}
                 </span>
               )}
             </div>
@@ -540,6 +605,15 @@ export function SunResultCard({
 
       {/* Main action row */}
       <div className="analysis-actions" style={{ marginTop: '0.9rem' }}>
+        {onScanSkyline && (
+          <button
+            type="button"
+            className="analysis-btn analysis-btn-sun"
+            onClick={onScanSkyline}
+          >
+            {usedSkyScanOnly ? 'Re-scan skyline' : 'Scan skyline'}
+          </button>
+        )}
         <button
           type="button"
           className="analysis-btn analysis-btn-secondary"
@@ -547,13 +621,15 @@ export function SunResultCard({
         >
           + Add more photos
         </button>
-        <button
-          type="button"
-          className="analysis-btn analysis-btn-secondary"
-          onClick={onAdjustSpotTap}
-        >
-          Adjust tapped spot
-        </button>
+        {!usedSkyScanOnly && (
+          <button
+            type="button"
+            className="analysis-btn analysis-btn-secondary"
+            onClick={onAdjustSpotTap}
+          >
+            Adjust tapped spot
+          </button>
+        )}
         <button
           type="button"
           className="analysis-btn analysis-btn-secondary"
@@ -575,7 +651,7 @@ export function SunResultCard({
             How much sky this spot can see: <strong>{viewModel.skyVisiblePct}%</strong>{' '}
             (opaque SVF {viewModel.svfValue.toFixed(3)}
             {showEffectiveSvf
-              ? `; leaf-off effective SVF ${viewModel.effectiveSvfValue.toFixed(3)} (${viewModel.effectiveSkyVisiblePct}% with bare branches, estimated using assumed 40% beam / 50% diffuse transmission)`
+              ? `; ${viewModel.dayLeaf === 'on' ? 'bare-branch' : 'leaf-off'} effective SVF ${viewModel.effectiveSvfValue.toFixed(3)} (${viewModel.effectiveSkyVisiblePct}% with bare branches, estimated using assumed 40% beam / 50% diffuse transmission)`
               : ''}
             )
           </p>
@@ -625,7 +701,7 @@ export function SunResultCard({
             <div style={{ marginTop: '0.35rem', fontSize: '0.9rem' }}>
               <p style={{ margin: '0 0 0.35rem' }}>{provenance.summary}</p>
               <p style={{ margin: 0 }}>
-                Lidar only: {provenance.lidarOnlyBins} · Confirmed by photo + lidar:{' '}
+                Skyline scan: {provenance.skyScanBins} · Lidar only: {provenance.lidarOnlyBins} · Confirmed by photo + lidar:{' '}
                 {provenance.photoAndLidarBins} · Updated by photo override:{' '}
                 {provenance.photoOverrideBins} · Photos only: {provenance.photoOnlyBins}
                 {provenance.datasetLabel ? ` · Dataset: ${provenance.datasetLabel}` : ''}

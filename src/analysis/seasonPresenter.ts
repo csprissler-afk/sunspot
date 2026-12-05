@@ -10,7 +10,8 @@ import {
   DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
   effectiveSvf,
   evaluateDay,
-  hasVegetationOccluder,
+  hasTransmittingOccluder,
+  isTransmittingOccluder,
   seasonSummary,
   sunPosition,
   svf,
@@ -25,6 +26,7 @@ import {
 import type {
   BuildSeasonViewModelOptions,
   HorizonCoverageReport,
+  MaskProvenance,
   SeasonViewModel,
 } from './types';
 
@@ -213,11 +215,20 @@ function deriveSeasonPlantVerdict(
     };
   }
 
-  if (!coverage.hasEnoughPhotos && cMin !== cMax) {
+  if (cMin !== cMax) {
+    const title =
+      minH >= 3 && minH < 6 && maxH >= 6
+        ? 'Borderline: full sun / part sun'
+        : minH < 3 && maxH >= 3 && maxH < 6
+          ? 'Borderline: part sun / shade'
+          : 'Borderline: full sun / part sun / shade';
+    const extra = !coverage.hasEnoughPhotos
+      ? adviceText
+      : 'Check the monthly dates below before planting heat-loving crops.';
     return {
       category: 'uncertain',
-      title: `Almost there: between ${minH.toFixed(1)} and ${maxH.toFixed(1)} h`,
-      detail: `Right now this spot falls near a category line across May–Sep. ${adviceText}`,
+      title,
+      detail: `Gets ${minH.toFixed(1)}–${maxH.toFixed(1)} h of direct sun per day across the May–Sep growing season, straddling a category line. ${extra}`,
     };
   }
 
@@ -237,25 +248,60 @@ function deriveSeasonPlantVerdict(
     };
   }
 
-  if (cMin === 'part sun' && cMax === 'part sun') {
-    return {
-      category: 'part sun',
-      title: 'Part sun (3–6 hours)',
-      detail: `Gets ${formatHoursRange(directSunH, false)} of direct sun across May–Sep — a bit light for fruiting full-sun crops, great for herbs, lettuce, and part-sun perennials.`,
-    };
-  }
-
-  // Known mask (uncertainty <= 2 h) with genuine spring/summer/fall seasonal swing
   return {
-    category: 'uncertain',
-    title: maxH >= 6 ? 'Part-season sun (varies by month)' : 'Borderline part sun / shade',
-    detail: `Sun changes naturally across the growing season from ${minH.toFixed(1)} h to ${maxH.toFixed(1)} h per day. Check the monthly dates below before planting heat-loving crops.`,
+    category: 'part sun',
+    title: 'Part sun (3–6 hours)',
+    detail: `Gets ${formatHoursRange(directSunH, false)} of direct sun across May–Sep — a bit light for fruiting full-sun crops, great for herbs, lettuce, and part-sun perennials.`,
+  };
+}
+
+function evaluateSurveyRelianceOnSunPath(
+  provenance: MaskProvenance | undefined,
+  crossedBins: readonly number[] | undefined,
+  dayMask: HorizonMask,
+): {
+  uses2022SurveyOnSunPath: boolean;
+  surveySunPathBinsCount: number;
+  surveyNoticeText?: string;
+} {
+  if (!provenance) {
+    return { uses2022SurveyOnSunPath: false, surveySunPathBinsCount: 0 };
+  }
+  const bins = crossedBins ?? Array.from({ length: 360 }, (_, i) => i);
+  const leafSrc = dayMask.leaf === 'off' ? provenance.off : provenance.on;
+  let surveySunPathBinsCount = 0;
+  let userMeasuredCount = 0;
+  for (const b of bins) {
+    const src = leafSrc[b];
+    if (src === 'lidar') {
+      surveySunPathBinsCount++;
+    } else if (
+      src === 'skyscan' ||
+      src === 'photo' ||
+      src === 'photo+lidar' ||
+      src === 'photo-override'
+    ) {
+      userMeasuredCount++;
+    }
+  }
+  if (surveySunPathBinsCount === 0) {
+    return { uses2022SurveyOnSunPath: false, surveySunPathBinsCount: 0 };
+  }
+  const surveyNoticeText =
+    userMeasuredCount === 0
+      ? "Estimate from the 2022 aerial survey — trees may have changed. Scan the skyline here to measure today's canopy."
+      : "Partly based on the 2022 aerial survey — trees may have changed in unmeasured directions. Scan the skyline here to measure today's canopy.";
+  return {
+    uses2022SurveyOnSunPath: true,
+    surveySunPathBinsCount,
+    surveyNoticeText,
   };
 }
 
 /**
- * Identifies 5-minute `day.series` points receiving bare-branch beam transmission under
- * leaf-off `'vegetation'` above `terrainElDeg`, matching `src/engine/day.ts`.
+ * Identifies 5-minute `day.series` points receiving bare-branch beam transmission
+ * (`'vegetation'` in `leaf === 'off'` or `'bare_all_year'` year-round) above `terrainElDeg`,
+ * matching `src/engine/day.ts`.
  */
 export function computeDaySeriesFiltered(
   spot: Spot,
@@ -263,7 +309,7 @@ export function computeDaySeriesFiltered(
   dayMask: HorizonMask,
   series: ReadonlyArray<{ t: string; wM2: number; lit: boolean | null }>,
 ): boolean[] {
-  if (dayMask.leaf !== 'off' || !dayMask.occluder || !hasVegetationOccluder(dayMask)) {
+  if (!dayMask.occluder || !hasTransmittingOccluder(dayMask)) {
     return series.map(() => false);
   }
   const dayStartMs = findLocalDayStartMs(dateStr, spot.tz);
@@ -277,7 +323,7 @@ export function computeDaySeriesFiltered(
     const pos = sunPosition(new Date(tMs).toISOString(), spot.lat, spot.lon, elevM);
     const bin = azToBin(pos.azDeg);
     return (
-      occluder[bin] === 'vegetation' &&
+      isTransmittingOccluder(occluder[bin], dayMask.leaf) &&
       pos.elDegApparent > Math.max(0, terrainElArr?.[bin] ?? 0)
     );
   });
@@ -437,8 +483,7 @@ export function buildSeasonViewModel(
   const effectiveSkyVisiblePct = Math.round(effectiveSvfValue * 100);
 
   const hasLeafOffVegetationRange =
-    dayMask.leaf === 'off' &&
-    hasVegetationOccluder(dayMask) &&
+    hasTransmittingOccluder(dayMask) &&
     (dayMax.energyKWhM2.clear - dayMin.energyKWhM2.clear > 0.005 ||
       (dayMax.dliMol ?? 0) - (dayMin.dliMol ?? 0) > 0.05);
 
@@ -447,6 +492,12 @@ export function buildSeasonViewModel(
     representativeDate,
     dayMask,
     day.series,
+  );
+
+  const surveyReliance = evaluateSurveyRelianceOnSunPath(
+    options.provenance,
+    coverage.crossedBins,
+    dayMask,
   );
 
   const seasonHasUncertainty = !coverage.hasEnoughPhotos || seasonRangeWidthH > 0.01;
@@ -485,9 +536,18 @@ export function buildSeasonViewModel(
     effectiveSvfValue,
     effectiveSkyVisiblePct,
     hasLeafOffVegetationRange,
+    dayLeaf: dayMask.leaf,
     daySeriesFiltered,
     daySeasonalAdvice,
     ...(options.provenance ? { provenance: options.provenance } : {}),
+    uses2022SurveyOnSunPath: surveyReliance.uses2022SurveyOnSunPath,
+    surveySunPathBinsCount: surveyReliance.surveySunPathBinsCount,
+    ...(surveyReliance.surveyNoticeText
+      ? { surveyNoticeText: surveyReliance.surveyNoticeText }
+      : {}),
+    ...(options.structureAlignmentCheck
+      ? { structureAlignmentCheck: options.structureAlignmentCheck }
+      : {}),
     seasonHasUncertainty,
     dayHasUncertainty,
     coverage,

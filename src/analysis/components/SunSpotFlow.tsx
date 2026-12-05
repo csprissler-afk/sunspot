@@ -8,10 +8,12 @@ import {
   readCurrentPositionOnce,
   RejectionList,
   resolvePendingPhoto,
+  SkyScanCapture,
   TimezoneConfirmPrompt,
   type ActiveSpotLocation,
   type IntakePhotoItem,
   type PendingTimezoneConfirmation,
+  type SkyScanResult,
 } from '@src/intake';
 import '@src/intake/intake.css';
 import '../analysis.css';
@@ -97,7 +99,8 @@ export function SunSpotFlow({
   seasonWorkerClient,
 }: SunSpotFlowProps) {
   const [step, setStep] = useState<SunSpotFlowStep>('add');
-  const [subMode, setSubMode] = useState<'none' | 'camera' | 'confirm-tz'>('none');
+  const [subMode, setSubMode] = useState<'none' | 'camera' | 'confirm-tz' | 'skyscan'>('none');
+  const [skyScanResult, setSkyScanResult] = useState<SkyScanResult | undefined>(undefined);
   const [activeSpot, setActiveSpot] = useState<ActiveSpotLocation | undefined>(initialSpot);
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | undefined>(undefined);
@@ -533,6 +536,7 @@ export function SunSpotFlow({
     setGeminiResults({});
     setConfirmedIds({});
     setGeminiError(undefined);
+    setSkyScanResult(undefined);
     setLidarPrior(undefined);
     setLidarPriorError(undefined);
     setWorkerViewModel(undefined);
@@ -560,16 +564,17 @@ export function SunSpotFlow({
   }, [step, decodedEntries, proposals, classifications, geminiResults]);
 
   const appliedMasks = useMemo(() => {
-    if (step !== 'result' || (analyzedPhotos.length === 0 && !lidarPrior)) {
+    if (step !== 'result' || (analyzedPhotos.length === 0 && !skyScanResult && !lidarPrior)) {
       return undefined;
     }
-    const observations = analyzedPhotos.map(
-      (a) => (a.gemini ?? a.classical).observation,
-    );
+    const observations = [
+      ...(skyScanResult?.observations ?? []),
+      ...analyzedPhotos.map((a) => (a.gemini ?? a.classical).observation),
+    ];
     return applyObservationsToMask(currentSpot.id, observations, {
       lidarPrior: lidarPrior ? toLidarPriorInput(lidarPrior) : undefined,
     });
-  }, [step, analyzedPhotos, currentSpot.id, lidarPrior]);
+  }, [step, analyzedPhotos, skyScanResult, currentSpot.id, lidarPrior]);
 
   const seasonOptions: BuildSeasonViewModelOptions = useMemo(
     () => ({
@@ -582,8 +587,9 @@ export function SunSpotFlow({
             ? 'off'
             : undefined,
       provenance: appliedMasks?.provenance,
+      structureAlignmentCheck: appliedMasks?.structureAlignmentCheck,
     }),
-    [selectedDate, leafConfig.mode, appliedMasks?.provenance],
+    [selectedDate, leafConfig.mode, appliedMasks?.provenance, appliedMasks?.structureAlignmentCheck],
   );
 
   const shouldUseAsyncWorker = seasonWorkerClient
@@ -664,6 +670,10 @@ export function SunSpotFlow({
             setStep('add');
           }}
           onAdjustSpotTap={() => setStep('tap')}
+          onScanSkyline={() => {
+            setStep('add');
+            setSubMode('skyscan');
+          }}
           onStartOver={handleReset}
           lidarPriorLabel={lidarPrior?.datasetLabel}
           lidarPriorError={lidarPriorError}
@@ -729,6 +739,26 @@ export function SunSpotFlow({
     );
   }
 
+  // Inline Tier C Sky Scan capture & review overlay inside Step 1
+  if (subMode === 'skyscan') {
+    return (
+      <div className="analysis-root">
+        <SkyScanCapture
+          spotId={currentSpot.id}
+          lat={currentSpot.lat}
+          lon={currentSpot.lon}
+          tz={currentSpot.tz}
+          onComplete={(result) => {
+            setSkyScanResult(result);
+            setSubMode('none');
+            setStep('result');
+          }}
+          onCancel={() => setSubMode('none')}
+        />
+      </div>
+    );
+  }
+
   // Inline camera overlay inside Step 1
   if (subMode === 'camera') {
     const latest = items[items.length - 1];
@@ -757,19 +787,19 @@ export function SunSpotFlow({
     );
   }
 
-  // Screen 1: Add photos + Option 1 spot location
+  // Screen 1: Tier C Sky Scan (primary) + Spot location + Secondary photo / 2022 survey options
   return (
     <div className="analysis-root">
-      <section className="analysis-card" aria-label="Add photos">
+      <section className="analysis-card" aria-label="Measure spot">
         <div className="analysis-step-bar" aria-label="Progress">
-          <span className="analysis-step-pill analysis-step-pill-active">1. Photos</span>
-          <span className="analysis-step-pill">2. Tap spot</span>
+          <span className="analysis-step-pill analysis-step-pill-active">1. Photos / Scan</span>
+          <span className="analysis-step-pill">2. Review / Tap</span>
           <span className="analysis-step-pill">3. Sun answer</span>
         </div>
 
-        <h1 className="analysis-heading">☀ Add photos of your spot</h1>
+        <h1 className="analysis-heading">☀ Measure your spot</h1>
         <p className="analysis-subcopy">
-          Pick sunny or shady photos from your album, or take a new photo right here.
+          Scan the skyline right where you&apos;re standing for today&apos;s sun answer, or add photos from your album.
         </p>
 
         {/* Option 1: Spot location bar (handles Android picker GPS stripping) */}
@@ -897,30 +927,89 @@ export function SunSpotFlow({
           )}
         </div>
 
-        <div className="analysis-actions">
-          <PhotoPicker
-            onFilesSelected={(files) => void handleFilesSelected(files)}
-            disabled={isBusy}
-            label={items.length > 0 ? 'Add more photos' : 'Pick photos from your album'}
-          />
+        {/* Primary Tier C action */}
+        <div className="analysis-actions" style={{ marginBottom: '0.85rem' }}>
           <button
             type="button"
             className="analysis-btn analysis-btn-sun"
             disabled={isBusy}
-            onClick={() => setSubMode('camera')}
+            onClick={() => setSubMode('skyscan')}
           >
-            <span aria-hidden="true">📷</span>
-            <span>Take a photo</span>
+            <span aria-hidden="true">🧭</span>
+            <span>Scan skyline (here now)</span>
           </button>
-          {items.length > 0 && (
+          {skyScanResult && (
             <button
               type="button"
               className="analysis-btn analysis-btn-primary"
               disabled={isBusy}
-              onClick={() => void prepareTapStep(items)}
+              onClick={() => setStep('result')}
             >
-              Next: tap your spot ({items.length}) →
+              See scan sun results →
             </button>
+          )}
+        </div>
+
+        {/* Secondary options: Photos & 2022 survey estimate */}
+        <div
+          style={{
+            borderTop: '1.5px solid #d4d4d4',
+            paddingTop: '0.75rem',
+          }}
+        >
+          <h2 className="analysis-heading" style={{ fontSize: '1.08rem', marginBottom: '0.3rem' }}>
+            Add photos of your spot
+          </h2>
+          <p className="analysis-subcopy" style={{ marginBottom: '0.6rem', fontSize: '0.92rem' }}>
+            Or use album photos, a camera shot, or a saved 2022 aerial survey estimate.
+          </p>
+          <div className="analysis-actions">
+            <PhotoPicker
+              onFilesSelected={(files) => void handleFilesSelected(files)}
+              disabled={isBusy}
+              label={items.length > 0 ? 'Add more photos' : 'Pick photos from your album'}
+            />
+            <button
+              type="button"
+              className="analysis-btn analysis-btn-secondary"
+              disabled={isBusy}
+              onClick={() => setSubMode('camera')}
+            >
+              <span aria-hidden="true">📷</span>
+              <span>Take a photo</span>
+            </button>
+            <label className="analysis-btn analysis-btn-secondary" style={{ cursor: 'pointer' }}>
+              <span>Load 2022 survey estimate</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="intake-visually-hidden"
+                disabled={isBusy}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  void handleSelectLidarPriorFile(file).then(() => {
+                    setStep('result');
+                  });
+                }}
+              />
+            </label>
+            {items.length > 0 && (
+              <button
+                type="button"
+                className="analysis-btn analysis-btn-primary"
+                disabled={isBusy}
+                onClick={() => void prepareTapStep(items)}
+              >
+                Next: tap your spot ({items.length}) →
+              </button>
+            )}
+          </div>
+          {lidarPriorError && (
+            <p style={{ margin: '0.5rem 0 0', fontWeight: 600 }} role="status">
+              ⚠ {lidarPriorError}
+            </p>
           )}
         </div>
 

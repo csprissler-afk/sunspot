@@ -274,15 +274,71 @@ function solveLinear3x3(
   return [x0, x1, x2];
 }
 
+function fitTiltPlaneFromSums(
+  sEE: number,
+  sEN: number,
+  sE: number,
+  sNN: number,
+  sN: number,
+  sEZ: number,
+  sNZ: number,
+  sZ: number,
+  count: number,
+  radiusM: number,
+  excludedBuildingCells?: number,
+): LocalTerrainTilt {
+  const extra =
+    excludedBuildingCells !== undefined ? { excludedBuildingCells } : {};
+  if (count < 3) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM, ...extra };
+  }
+
+  const solved = solveLinear3x3(
+    [
+      [sEE, sEN, sE],
+      [sEN, sNN, sN],
+      [sE, sN, count],
+    ],
+    [sEZ, sNZ, sZ],
+  );
+  if (!solved) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM, ...extra };
+  }
+
+  const [a, b] = solved;
+  const grad = Math.hypot(a, b);
+  const slopeDeg = Math.atan(grad) * RAD2DEG;
+  if (grad < 1e-9) {
+    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM, ...extra };
+  }
+  const aspectRaw = (Math.atan2(-a, -b) * RAD2DEG + 360) % 360;
+  return {
+    slopeDeg: Number(slopeDeg.toFixed(3)),
+    aspectDeg: Number((aspectRaw === 360 ? 0 : aspectRaw).toFixed(2)),
+    sampleCount: count,
+    radiusM,
+    ...extra,
+  };
+}
+
 /**
  * Fits a least-squares plane `z(E, N) = a·E + b·N + c` over valid DTM cells within `radiusM`
  * of `spot` to characterize local ground slope and downhill aspect (`0` = north, clockwise)
  * for tilted-surface irradiance scaling (not horizon blocking).
+ *
+ * When `exclusion.buildingFootprints` is supplied, DTM cells falling inside buffered
+ * footprints (`buildingBufferM`, default `1.0 m`) are excluded so hydro-flattened / interpolated
+ * basement pads do not bias terrain slope, falling back to the unfiltered fit only if fewer
+ * than 6 valid ground cells remain outside footprints.
  */
 export function computeLocalTerrainTilt(
   spot: Spot,
   dtm: SurfaceGrid,
   radiusM = DEFAULT_TILT_RADIUS_M,
+  exclusion?: {
+    buildingFootprints?: readonly BuildingFootprint[];
+    buildingBufferM?: number;
+  },
 ): LocalTerrainTilt {
   const anchor = resolveSpotInGrid(spot, dtm);
   let centerX = anchor.spotEastM;
@@ -297,15 +353,34 @@ export function computeLocalTerrainTilt(
   const colCenter = Math.round((centerX - dtm.originXM) / dtm.cellSizeM);
   const rowCenter = Math.round((dtm.originYM - centerY) / dtm.cellSizeM);
 
-  let sEE = 0;
-  let sEN = 0;
-  let sE = 0;
-  let sNN = 0;
-  let sN = 0;
-  let sEZ = 0;
-  let sNZ = 0;
-  let sZ = 0;
-  let count = 0;
+  const footprints = exclusion?.buildingFootprints;
+  const hasFootprints = footprints !== undefined && footprints.length > 0;
+  const indexedFootprints = hasFootprints
+    ? indexFootprintsEnu(footprints, spot.lat, spot.lon)
+    : [];
+  const bufferM = exclusion?.buildingBufferM ?? DEFAULT_BUILDING_BUFFER_M;
+
+  let rawEE = 0;
+  let rawEN = 0;
+  let rawE = 0;
+  let rawNN = 0;
+  let rawN = 0;
+  let rawEZ = 0;
+  let rawNZ = 0;
+  let rawZ = 0;
+  let rawCount = 0;
+
+  let filtEE = 0;
+  let filtEN = 0;
+  let filtE = 0;
+  let filtNN = 0;
+  let filtN = 0;
+  let filtEZ = 0;
+  let filtNZ = 0;
+  let filtZ = 0;
+  let filtCount = 0;
+  let excludedBuildingCells = 0;
+
   const r2 = radiusM * radiusM;
 
   for (let r = Math.max(0, rowCenter - searchHalfCells); r <= Math.min(dtm.height - 1, rowCenter + searchHalfCells); r++) {
@@ -327,47 +402,66 @@ export function computeLocalTerrainTilt(
       }
 
       if (eastOff * eastOff + northOff * northOff > r2 + 1e-6) continue;
-      sEE += eastOff * eastOff;
-      sEN += eastOff * northOff;
-      sE += eastOff;
-      sNN += northOff * northOff;
-      sN += northOff;
-      sEZ += eastOff * v;
-      sNZ += northOff * v;
-      sZ += v;
-      count++;
+      rawEE += eastOff * eastOff;
+      rawEN += eastOff * northOff;
+      rawE += eastOff;
+      rawNN += northOff * northOff;
+      rawN += northOff;
+      rawEZ += eastOff * v;
+      rawNZ += northOff * v;
+      rawZ += v;
+      rawCount++;
+
+      if (
+        hasFootprints &&
+        pointInBufferedFootprintsEnu(eastOff, northOff, indexedFootprints, bufferM)
+      ) {
+        excludedBuildingCells++;
+      } else {
+        filtEE += eastOff * eastOff;
+        filtEN += eastOff * northOff;
+        filtE += eastOff;
+        filtNN += northOff * northOff;
+        filtN += northOff;
+        filtEZ += eastOff * v;
+        filtNZ += northOff * v;
+        filtZ += v;
+        filtCount++;
+      }
     }
   }
 
-  if (count < 3) {
-    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
+  if (!hasFootprints) {
+    return fitTiltPlaneFromSums(rawEE, rawEN, rawE, rawNN, rawN, rawEZ, rawNZ, rawZ, rawCount, radiusM);
   }
-
-  const solved = solveLinear3x3(
-    [
-      [sEE, sEN, sE],
-      [sEN, sNN, sN],
-      [sE, sN, count],
-    ],
-    [sEZ, sNZ, sZ],
-  );
-  if (!solved) {
-    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
+  if (filtCount < 6) {
+    return fitTiltPlaneFromSums(
+      rawEE,
+      rawEN,
+      rawE,
+      rawNN,
+      rawN,
+      rawEZ,
+      rawNZ,
+      rawZ,
+      rawCount,
+      radiusM,
+      0,
+    );
   }
-
-  const [a, b] = solved;
-  const grad = Math.hypot(a, b);
-  const slopeDeg = Math.atan(grad) * RAD2DEG;
-  if (grad < 1e-9) {
-    return { slopeDeg: 0, aspectDeg: 0, sampleCount: count, radiusM };
-  }
-  const aspectRaw = (Math.atan2(-a, -b) * RAD2DEG + 360) % 360;
-  return {
-    slopeDeg: Number(slopeDeg.toFixed(3)),
-    aspectDeg: Number((aspectRaw === 360 ? 0 : aspectRaw).toFixed(2)),
-    sampleCount: count,
+  return fitTiltPlaneFromSums(
+    filtEE,
+    filtEN,
+    filtE,
+    filtNN,
+    filtN,
+    filtEZ,
+    filtNZ,
+    filtZ,
+    filtCount,
     radiusM,
-  };
+    excludedBuildingCells,
+  );
 }
 
 /**
@@ -1448,7 +1542,14 @@ export function analyzeSurface(
     0;
   const spotGroundSampleCount = spotGround3x3.sampleCount;
 
-  const localTilt = computeLocalTerrainTilt(spot, dtm, tiltRadiusM);
+  const localTiltRaw = computeLocalTerrainTilt(spot, dtm, tiltRadiusM);
+  const localTilt =
+    buildingFootprints.length > 0
+      ? computeLocalTerrainTilt(spot, dtm, tiltRadiusM, {
+          buildingFootprints,
+          buildingBufferM,
+        })
+      : { ...localTiltRaw, excludedBuildingCells: 0 };
 
   const stencil = buildSpotStencil(spotErrorM);
   const stencilGroundZ = stencil.map((pt) => {
@@ -1969,6 +2070,7 @@ export function analyzeSurface(
     spotGroundSampleCount,
     hEyeM,
     localTilt,
+    localTiltRaw,
     observations,
     leafOnMask,
     leafOffMask,

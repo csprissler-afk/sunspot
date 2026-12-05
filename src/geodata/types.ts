@@ -195,6 +195,8 @@ export type LocalTerrainTilt = {
   aspectDeg: number;
   sampleCount: number;
   radiusM: number;
+  /** Count of DTM cells within `radiusM` excluded by buffered building footprints (diagnostic). */
+  excludedBuildingCells?: number;
 };
 
 export type LowCanopySearchOptions = {
@@ -228,6 +230,8 @@ export type SurfaceAnalysisResult = {
   spotGroundSampleCount: number;
   hEyeM: number;
   localTilt: LocalTerrainTilt;
+  /** Unfiltered DTM plane fit without building-footprint exclusions (retained as diagnostic). */
+  localTiltRaw?: LocalTerrainTilt;
   /** 360 x 1 deg contract-compliant `geodata` observations (`leaf: 'unknown'` by default). */
   observations: Observation[];
   /** Leaf-on seeded horizon mask (`leaf: 'on'`, carrying `occluder` and `terrainElDeg`). */

@@ -25,11 +25,17 @@ export type SpotPlacementMetadata = {
   anchorLabel?: string;
   anchorLat: number;
   anchorLon: number;
-  mode: 'cartesian' | 'polar';
+  mode: 'cartesian' | 'polar' | 'trilateration';
   eastM: number;
   northM: number;
   distanceM?: number;
   bearingDeg?: number;
+  anchorBLabel?: string;
+  anchorBLat?: number;
+  anchorBLon?: number;
+  distAM?: number;
+  distBM?: number;
+  chosenSide?: 'left' | 'right';
 };
 
 export type RawTestSpotEntry = {
@@ -127,6 +133,18 @@ export function upsertSpotWithOffset(
       : {}),
     ...(input.placement.bearingDeg !== undefined
       ? { bearingDeg: Number(input.placement.bearingDeg.toFixed(2)) }
+      : {}),
+    ...(input.placement.anchorBLat !== undefined
+      ? { anchorBLat: Number(input.placement.anchorBLat.toFixed(7)) }
+      : {}),
+    ...(input.placement.anchorBLon !== undefined
+      ? { anchorBLon: Number(input.placement.anchorBLon.toFixed(7)) }
+      : {}),
+    ...(input.placement.distAM !== undefined
+      ? { distAM: Number(input.placement.distAM.toFixed(3)) }
+      : {}),
+    ...(input.placement.distBM !== undefined
+      ? { distBM: Number(input.placement.distBM.toFixed(3)) }
       : {}),
   };
 

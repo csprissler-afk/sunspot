@@ -831,4 +831,63 @@ describe('Phase 3B building-footprint occluder classifier, roughness diagnostic 
     expect(res3979.bins[90]!.occluder).toBe('vegetation');
     expect(res3979.bins[180]!.occluder).toBe('terrain');
   });
+
+  it('excludes buffered building footprints from computeLocalTerrainTilt and records localTiltRaw vs localTilt in analyzeSurface', () => {
+    // Yard DTM is flat at 80 m except for an artificial +0.8 m/m pad slope starting at e = 1 (0.5 m outside wall e = 1.5, well within +1.0 m buffer)
+    const dtm = makeEnuGrid(25, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= 1 && e <= 10 && Math.abs(n) <= 6) {
+        return 80 + 0.8 * e;
+      }
+      return 80;
+    });
+    const dsm = makeEnuGrid(25, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      e >= 1.5 && e <= 10 && Math.abs(n) <= 6 ? 89 : 80,
+    );
+    const bldgFp = makeEnuFootprint('adj-house', [
+      [1.5, -6],
+      [10, -6],
+      [10, 6],
+      [1.5, 6],
+      [1.5, -6],
+    ]);
+
+    const rawTilt = computeLocalTerrainTilt(PICTON_SPOT, dtm, 5);
+    expect(rawTilt.slopeDeg).toBeGreaterThan(10);
+    expect(rawTilt.excludedBuildingCells).toBeUndefined();
+
+    const cleanTilt = computeLocalTerrainTilt(PICTON_SPOT, dtm, 5, {
+      buildingFootprints: [bldgFp],
+      buildingBufferM: 1.0,
+    });
+    expect(cleanTilt.excludedBuildingCells).toBeGreaterThan(0);
+    expect(cleanTilt.sampleCount).toBeLessThan(rawTilt.sampleCount);
+    expect(cleanTilt.slopeDeg).toBeCloseTo(0, 3);
+
+    const analysis = analyzeSurface(PICTON_SPOT, dsm, dtm, {
+      radiusM: 20,
+      terrainRadiusM: 20,
+      tiltRadiusM: 5,
+      buildingFootprints: [bldgFp],
+      buildingBufferM: 1.0,
+    });
+    expect(analysis.localTiltRaw!.slopeDeg).toBeCloseTo(rawTilt.slopeDeg, 2);
+    expect(analysis.localTilt.slopeDeg).toBeCloseTo(0, 3);
+    expect(analysis.localTilt.excludedBuildingCells).toBeGreaterThan(0);
+
+    // Fallback when < 6 valid ground cells remain outside a surrounding footprint
+    const hugeFp = makeEnuFootprint('huge-bldg', [
+      [-10, -10],
+      [10, -10],
+      [10, 10],
+      [-10, 10],
+      [-10, -10],
+    ]);
+    const fallbackTilt = computeLocalTerrainTilt(PICTON_SPOT, dtm, 5, {
+      buildingFootprints: [hugeFp],
+      buildingBufferM: 1.0,
+    });
+    expect(fallbackTilt.sampleCount).toBe(rawTilt.sampleCount);
+    expect(fallbackTilt.slopeDeg).toBeCloseTo(rawTilt.slopeDeg, 3);
+    expect(fallbackTilt.excludedBuildingCells).toBe(0);
+  });
 });

@@ -278,3 +278,144 @@ export function computePointFromKnownOffset(
     northM: Number(northM.toFixed(4)),
   };
 }
+
+const COMPASS_16 = [
+  'N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+  'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+] as const;
+
+function bearingToCompass16(bearingDeg: number): string {
+  const norm = ((bearingDeg % 360) + 360) % 360;
+  return COMPASS_16[Math.round(norm / 22.5) % 16]!;
+}
+
+export type TrilaterationCandidate = {
+  side: 'left' | 'right';
+  compassLabel: string; // e.g. 'NNE side', 'SSW side' (direction from A->B chord midpoint)
+  lat: number;
+  lon: number;
+  eastM: number; // relative to Anchor A
+  northM: number; // relative to Anchor A
+  residualM: number; // max(|dist(P,A) - distAM|, |dist(P,B) - distBM|)
+};
+
+export type TrilaterationResult =
+  | {
+      ok: true;
+      baselineM: number;
+      tangent: boolean;
+      candidates: [TrilaterationCandidate, TrilaterationCandidate];
+    }
+  | { ok: false; baselineM: number; reason: string };
+
+/**
+ * Solves two-distance horizontal trilateration in local true-north ENU anchored at A
+ * and converts both circle-circle intersection candidates (`left` and `right` of A->B)
+ * back to WGS84 coordinates with forward-projected distance residuals.
+ */
+export function solveTwoDistanceTrilateration(
+  anchorALat: number,
+  anchorALon: number,
+  distAM: number,
+  anchorBLat: number,
+  anchorBLon: number,
+  distBM: number,
+): TrilaterationResult {
+  if (
+    !Number.isFinite(anchorALat) ||
+    anchorALat < -90 ||
+    anchorALat > 90 ||
+    !Number.isFinite(anchorALon) ||
+    anchorALon < -180 ||
+    anchorALon > 180 ||
+    !Number.isFinite(anchorBLat) ||
+    anchorBLat < -90 ||
+    anchorBLat > 90 ||
+    !Number.isFinite(anchorBLon) ||
+    anchorBLon < -180 ||
+    anchorBLon > 180
+  ) {
+    return {
+      ok: false,
+      baselineM: 0,
+      reason: 'Invalid anchor coordinates; expected finite WGS84 latitude and longitude.',
+    };
+  }
+
+  const bEnu = latLonToEnu(anchorBLat, anchorBLon, anchorALat, anchorALon);
+  const bx = bEnu.eastM;
+  const by = bEnu.northM;
+  const baselineM = Math.hypot(bx, by);
+
+  if (!Number.isFinite(distAM) || distAM <= 0 || !Number.isFinite(distBM) || distBM <= 0) {
+    return {
+      ok: false,
+      baselineM,
+      reason: 'Both measured distances (distAM and distBM) must be finite positive numbers.',
+    };
+  }
+
+  if (baselineM <= 1e-6) {
+    return {
+      ok: false,
+      baselineM,
+      reason: 'Anchor A and Anchor B are coincident or too close together (baseline <= 1e-6 m).',
+    };
+  }
+
+  if (baselineM > distAM + distBM + 1e-3) {
+    return {
+      ok: false,
+      baselineM,
+      reason: `Circles do not intersect: Anchor A–B separation (${baselineM.toFixed(2)} m) exceeds distA + distB (${(distAM + distBM).toFixed(2)} m).`,
+    };
+  }
+
+  if (baselineM < Math.abs(distAM - distBM) - 1e-3) {
+    return {
+      ok: false,
+      baselineM,
+      reason: `Circles do not intersect: one circle encloses the other (|distA - distB| = ${Math.abs(distAM - distBM).toFixed(2)} m > baseline ${baselineM.toFixed(2)} m).`,
+    };
+  }
+
+  const a = (distAM * distAM - distBM * distBM + baselineM * baselineM) / (2 * baselineM);
+  const h = Math.sqrt(Math.max(0, distAM * distAM - a * a));
+  const tangent = h <= 1e-3;
+  const ux = bx / baselineM;
+  const uy = by / baselineM;
+
+  const makeCandidate = (
+    side: 'left' | 'right',
+    px: number,
+    py: number,
+    sideSign: 1 | -1,
+  ): TrilaterationCandidate => {
+    const ll = enuToLatLon(px, py, anchorALat, anchorALon);
+    const pFromA = latLonToEnu(ll.latDeg, ll.lonDeg, anchorALat, anchorALon);
+    const pFromB = latLonToEnu(ll.latDeg, ll.lonDeg, anchorBLat, anchorBLon);
+    const errA = Math.abs(Math.hypot(pFromA.eastM, pFromA.northM) - distAM);
+    const errB = Math.abs(Math.hypot(pFromB.eastM, pFromB.northM) - distBM);
+    const dirE = h > 1e-6 ? px - a * ux : -sideSign * uy;
+    const dirN = h > 1e-6 ? py - a * uy : sideSign * ux;
+    const compassBearingDeg = Math.atan2(dirE, dirN) * RAD2DEG;
+    return {
+      side,
+      compassLabel: `${bearingToCompass16(compassBearingDeg)} side`,
+      lat: ll.latDeg,
+      lon: ll.lonDeg,
+      eastM: Number(px.toFixed(4)),
+      northM: Number(py.toFixed(4)),
+      residualM: Number(Math.max(errA, errB).toFixed(6)),
+    };
+  };
+
+  const left = makeCandidate('left', a * ux - h * uy, a * uy + h * ux, 1);
+  const right = makeCandidate('right', a * ux + h * uy, a * uy - h * ux, -1);
+  return {
+    ok: true,
+    baselineM,
+    tangent,
+    candidates: [left, right],
+  };
+}

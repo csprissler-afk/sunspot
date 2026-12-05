@@ -420,7 +420,14 @@ function renderLocalHtmlPage(
     .offset-box h3 { font-size: 0.98rem; margin: 0 0 0.5rem; }
     .offset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.5rem; }
     .offset-preview { font-size: 0.85rem; margin-top: 0.5rem; padding: 0.4rem 0.5rem; background: #fff; border: 1px solid #000; }
-    .corner-dot { cursor: pointer; }
+    .offset-preview.error { border-color: #9e1f1c; background: #fef2f2; color: #7f1d1d; font-weight: 600; }
+    .trilat-radios { display: flex; flex-direction: column; gap: 0.35rem; margin-top: 0.5rem; }
+    .trilat-radio-opt { display: flex; flex-direction: row; align-items: center; gap: 0.45rem; font-size: 0.86rem; font-weight: 600; background: #fff; border: 1px solid #000; padding: 0.3rem 0.5rem; cursor: pointer; }
+    .trilat-radio-opt input[type="radio"] { min-height: auto; margin: 0; width: 16px; height: 16px; }
+    .trilat-target-row { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.45rem; font-size: 0.84rem; font-weight: 600; }
+    .trilat-target-row label { flex-direction: row; align-items: center; gap: 0.3rem; cursor: pointer; }
+    .trilat-target-row input[type="radio"] { min-height: auto; margin: 0; }
+    .corner-dot, .trilat-pin { cursor: pointer; }
   </style>
 </head>
 <body>
@@ -482,23 +489,30 @@ function renderLocalHtmlPage(
                     <input type="text" name="newSpotLabel" id="newSpotLabelInput" placeholder="Keep existing or set label" />
                   </label>
                   <label>
-                    Anchor source
+                    Anchor A source
                     <select name="anchorMode" id="anchorModeSelect">
                       <option value="corner">Building corner</option>
+                      <option value="spot">Existing spot</option>
                       <option value="map">Pick anchor on map</option>
                       <option value="manual">Manual lat/lon</option>
                     </select>
                   </label>
                   <label id="cornerAnchorWrap">
-                    Building corner anchor
+                    Building corner anchor A
                     <select name="cornerId" id="cornerAnchorSelect"></select>
                   </label>
+                  <label id="anchorASpotWrap" style="display:none;">
+                    Existing spot A
+                    <select name="anchorASpotId" id="anchorASpotSelect">
+                      ${optsHtml}
+                    </select>
+                  </label>
                   <label id="manualLatWrap" style="display:none;">
-                    Anchor lat (deg)
+                    Anchor A lat (deg)
                     <input type="number" step="0.000001" name="manualLat" id="manualLatInput" placeholder="45.xxxxxx" />
                   </label>
                   <label id="manualLonWrap" style="display:none;">
-                    Anchor lon (deg)
+                    Anchor A lon (deg)
                     <input type="number" step="0.000001" name="manualLon" id="manualLonInput" placeholder="-75.xxxxxx" />
                   </label>
                   <label>
@@ -506,6 +520,7 @@ function renderLocalHtmlPage(
                     <select name="offsetMode" id="offsetModeSelect">
                       <option value="cartesian">Cartesian (ΔE / ΔN m)</option>
                       <option value="polar">Polar (Distance / Bearing)</option>
+                      <option value="trilateration">Two distances (trilateration)</option>
                     </select>
                   </label>
                   <label id="cartEastWrap">
@@ -524,10 +539,62 @@ function renderLocalHtmlPage(
                     Bearing (° CW from N)
                     <input type="number" step="1" name="offsetBearingDeg" id="offsetBearingInput" value="180" />
                   </label>
+                  <label id="distAWrap" style="display:none;">
+                    Distance from Anchor A (m)
+                    <input type="number" step="0.05" min="0.05" name="distAM" id="distAMInput" value="10" />
+                  </label>
+                  <label id="anchorBModeWrap" style="display:none;">
+                    Anchor B source
+                    <select name="anchorBMode" id="anchorBModeSelect">
+                      <option value="corner">Building corner</option>
+                      <option value="spot">Existing spot</option>
+                      <option value="map">Pick anchor on map</option>
+                      <option value="manual">Manual lat/lon</option>
+                    </select>
+                  </label>
+                  <label id="cornerBAnchorWrap" style="display:none;">
+                    Building corner anchor B
+                    <select name="cornerBId" id="cornerBAnchorSelect"></select>
+                  </label>
+                  <label id="anchorBSpotWrap" style="display:none;">
+                    Existing spot B
+                    <select name="anchorBSpotId" id="anchorBSpotSelect">
+                      ${optsHtml}
+                    </select>
+                  </label>
+                  <label id="manualBLatWrap" style="display:none;">
+                    Anchor B lat (deg)
+                    <input type="number" step="0.000001" name="manualBLat" id="manualBLatInput" placeholder="45.xxxxxx" />
+                  </label>
+                  <label id="manualBLonWrap" style="display:none;">
+                    Anchor B lon (deg)
+                    <input type="number" step="0.000001" name="manualBLon" id="manualBLonInput" placeholder="-75.xxxxxx" />
+                  </label>
+                  <label id="distBWrap" style="display:none;">
+                    Distance from Anchor B (m)
+                    <input type="number" step="0.05" min="0.05" name="distBM" id="distBMInput" value="10" />
+                  </label>
+                </div>
+                <div class="trilat-target-row" id="trilatPickTargetRow" style="display:none;">
+                  <span>Map / corner click assigns:</span>
+                  <label><input type="radio" name="trilatPickTarget" id="pickTargetARadio" value="A" checked /> Anchor A</label>
+                  <label><input type="radio" name="trilatPickTarget" id="pickTargetBRadio" value="B" /> Anchor B</label>
+                </div>
+                <div class="trilat-radios" id="trilatChoicesBox" style="display:none;">
+                  <label class="trilat-radio-opt">
+                    <input type="radio" name="chosenSide" id="chosenLeftRadio" value="left" checked />
+                    <span id="chosenLeftLabel">Option 1 (left)</span>
+                  </label>
+                  <label class="trilat-radio-opt">
+                    <input type="radio" name="chosenSide" id="chosenRightRadio" value="right" />
+                    <span id="chosenRightLabel">Option 2 (right)</span>
+                  </label>
                 </div>
                 <input type="hidden" name="anchorRelEastM" id="anchorRelEastInput" value="0" />
                 <input type="hidden" name="anchorRelNorthM" id="anchorRelNorthInput" value="0" />
-                <div class="offset-preview" id="offsetPreviewText">Select an anchor corner or click on the map to preview offset placement.</div>
+                <input type="hidden" name="anchorBRelEastM" id="anchorBRelEastInput" value="0" />
+                <input type="hidden" name="anchorBRelNorthM" id="anchorBRelNorthInput" value="0" />
+                <div class="offset-preview" id="offsetPreviewText">Select an anchor or click on the map to preview offset placement.</div>
                 <div class="actions-row">
                   <button type="submit">Place / Update spot by offset</button>
                 </div>
@@ -727,6 +794,8 @@ function renderLocalHtmlPage(
     const anchorModeSel = document.getElementById('anchorModeSelect');
     const cornerAnchorWrap = document.getElementById('cornerAnchorWrap');
     const cornerAnchorSel = document.getElementById('cornerAnchorSelect');
+    const anchorASpotWrap = document.getElementById('anchorASpotWrap');
+    const anchorASpotSel = document.getElementById('anchorASpotSelect');
     const manualLatWrap = document.getElementById('manualLatWrap');
     const manualLonWrap = document.getElementById('manualLonWrap');
     const offsetModeSel = document.getElementById('offsetModeSelect');
@@ -734,30 +803,70 @@ function renderLocalHtmlPage(
     const cartNorthWrap = document.getElementById('cartNorthWrap');
     const polarDistWrap = document.getElementById('polarDistWrap');
     const polarBearingWrap = document.getElementById('polarBearingWrap');
+    const distAWrap = document.getElementById('distAWrap');
+    const anchorBModeWrap = document.getElementById('anchorBModeWrap');
+    const anchorBModeSel = document.getElementById('anchorBModeSelect');
+    const cornerBAnchorWrap = document.getElementById('cornerBAnchorWrap');
+    const cornerBAnchorSel = document.getElementById('cornerBAnchorSelect');
+    const anchorBSpotWrap = document.getElementById('anchorBSpotWrap');
+    const anchorBSpotSel = document.getElementById('anchorBSpotSelect');
+    const manualBLatWrap = document.getElementById('manualBLatWrap');
+    const manualBLonWrap = document.getElementById('manualBLonWrap');
+    const distBWrap = document.getElementById('distBWrap');
+    const distAMInput = document.getElementById('distAMInput');
+    const distBMInput = document.getElementById('distBMInput');
+    const trilatPickTargetRow = document.getElementById('trilatPickTargetRow');
+    const pickTargetARadio = document.getElementById('pickTargetARadio');
+    const pickTargetBRadio = document.getElementById('pickTargetBRadio');
+    const trilatChoicesBox = document.getElementById('trilatChoicesBox');
+    const chosenLeftRadio = document.getElementById('chosenLeftRadio');
+    const chosenRightRadio = document.getElementById('chosenRightRadio');
+    const chosenLeftLabel = document.getElementById('chosenLeftLabel');
+    const chosenRightLabel = document.getElementById('chosenRightLabel');
     const offsetEastInput = document.getElementById('offsetEastInput');
     const offsetNorthInput = document.getElementById('offsetNorthInput');
     const offsetDistInput = document.getElementById('offsetDistanceInput');
     const offsetBearingInput = document.getElementById('offsetBearingInput');
     const anchorRelEastInput = document.getElementById('anchorRelEastInput');
     const anchorRelNorthInput = document.getElementById('anchorRelNorthInput');
+    const anchorBRelEastInput = document.getElementById('anchorBRelEastInput');
+    const anchorBRelNorthInput = document.getElementById('anchorBRelNorthInput');
     const offsetPreviewText = document.getElementById('offsetPreviewText');
 
-    for (const anc of MAP_DATA.anchors || []) {
-      const opt = document.createElement('option');
-      opt.value = anc.id;
-      opt.textContent = anc.label;
-      cornerAnchorSel.appendChild(opt);
+    function populateCornerSelect(sel, defaultIdx) {
+      const anchorsList = MAP_DATA.anchors || [];
+      for (const anc of anchorsList) {
+        const opt = document.createElement('option');
+        opt.value = anc.id;
+        opt.textContent = anc.label;
+        sel.appendChild(opt);
+      }
+      if (anchorsList.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '(No nearby building corners found)';
+        sel.appendChild(opt);
+      } else {
+        const picked = anchorsList[Math.min(defaultIdx, anchorsList.length - 1)];
+        sel.value = picked.id;
+      }
     }
+
+    populateCornerSelect(cornerAnchorSel, 0);
+    populateCornerSelect(cornerBAnchorSel, 1);
     if ((MAP_DATA.anchors || []).length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = '(No nearby building corners found)';
-      cornerAnchorSel.appendChild(opt);
-      anchorModeSel.value = 'map';
+      anchorModeSel.value = 'spot';
+      anchorBModeSel.value = 'spot';
     } else {
-      const firstAnc = MAP_DATA.anchors[0];
-      anchorRelEastInput.value = String(firstAnc.relEastM);
-      anchorRelNorthInput.value = String(firstAnc.relNorthM);
+      const a0 = MAP_DATA.anchors[0];
+      const b0 = MAP_DATA.anchors[Math.min(1, MAP_DATA.anchors.length - 1)];
+      anchorRelEastInput.value = String(a0.relEastM);
+      anchorRelNorthInput.value = String(a0.relNorthM);
+      anchorBRelEastInput.value = String(b0.relEastM);
+      anchorBRelNorthInput.value = String(b0.relNorthM);
+    }
+    if ((MAP_DATA.spots || []).length > 1) {
+      anchorBSpotSel.value = MAP_DATA.spots[1].id;
     }
 
     for (const anc of MAP_DATA.anchors || []) {
@@ -773,13 +882,64 @@ function renderLocalHtmlPage(
       dot.appendChild(el('title', {}, anc.label));
       dot.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        anchorModeSel.value = 'corner';
-        cornerAnchorSel.value = anc.id;
-        anchorRelEastInput.value = String(anc.relEastM);
-        anchorRelNorthInput.value = String(anc.relNorthM);
+        const assignB = offsetModeSel.value === 'trilateration' && pickTargetBRadio.checked;
+        if (assignB) {
+          anchorBModeSel.value = 'corner';
+          cornerBAnchorSel.value = anc.id;
+          anchorBRelEastInput.value = String(anc.relEastM);
+          anchorBRelNorthInput.value = String(anc.relNorthM);
+        } else {
+          anchorModeSel.value = 'corner';
+          cornerAnchorSel.value = anc.id;
+          anchorRelEastInput.value = String(anc.relEastM);
+          anchorRelNorthInput.value = String(anc.relNorthM);
+        }
         syncOffsetUiState();
       });
       anchorGroup.appendChild(dot);
+    }
+
+    function compass16(bearingDeg) {
+      const dirs = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+      const norm = ((bearingDeg % 360) + 360) % 360;
+      return dirs[Math.round(norm / 22.5) % 16];
+    }
+
+    function solveTrilatEnu(ax, ay, da, bx, by, db) {
+      if (!Number.isFinite(da) || da <= 0 || !Number.isFinite(db) || db <= 0) {
+        return { ok: false, reason: 'Distances from Anchor A and Anchor B must both be positive finite numbers.' };
+      }
+      const dx = bx - ax;
+      const dy = by - ay;
+      const D = Math.hypot(dx, dy);
+      if (D <= 1e-6) {
+        return { ok: false, reason: 'Anchor A and Anchor B are coincident (baseline = 0 m).' };
+      }
+      if (D > da + db + 1e-3) {
+        return { ok: false, reason: 'Circles do not intersect: A–B baseline (' + D.toFixed(2) + ' m) exceeds distA + distB (' + (da + db).toFixed(2) + ' m).' };
+      }
+      if (D < Math.abs(da - db) - 1e-3) {
+        return { ok: false, reason: 'Circles do not intersect: one encloses the other (|distA - distB| = ' + Math.abs(da - db).toFixed(2) + ' m > baseline ' + D.toFixed(2) + ' m).' };
+      }
+      const a = (da * da - db * db + D * D) / (2 * D);
+      const h = Math.sqrt(Math.max(0, da * da - a * a));
+      const ux = dx / D;
+      const uy = dy / D;
+      const makeCand = (side, px, py, sgn) => {
+        const dirE = h > 1e-6 ? (px - (ax + a * ux)) : (-sgn * uy);
+        const dirN = h > 1e-6 ? (py - (ay + a * uy)) : (sgn * ux);
+        const brg = (Math.atan2(dirE, dirN) * 180) / Math.PI;
+        return { side, compassLabel: compass16(brg) + ' side', eastM: px, northM: py };
+      };
+      return {
+        ok: true,
+        baselineM: D,
+        tangent: h <= 1e-3,
+        candidates: [
+          makeCand('left', ax + a * ux - h * uy, ay + a * uy + h * ux, 1),
+          makeCand('right', ax + a * ux + h * uy, ay + a * uy - h * ux, -1),
+        ],
+      };
     }
 
     function computeOffsetDelta() {
@@ -796,19 +956,27 @@ function renderLocalHtmlPage(
       return { dE, dN };
     }
 
-    function getActiveAnchorEnu() {
-      const mode = anchorModeSel.value;
+    function getAnchorEnuFor(mode, cornerId, spotId, relEastInput, relNorthInput) {
       if (mode === 'corner') {
-        const anc = (MAP_DATA.anchors || []).find((a) => a.id === cornerAnchorSel.value);
+        const anc = (MAP_DATA.anchors || []).find((a) => a.id === cornerId);
         return anc ? { eastM: anc.relEastM, northM: anc.relNorthM, label: anc.label } : null;
       }
+      if (mode === 'spot') {
+        const sp = (MAP_DATA.spots || []).find((s) => s.id === spotId);
+        return sp ? { eastM: sp.relEastM, northM: sp.relNorthM, label: 'spot ' + sp.id } : null;
+      }
       if (mode === 'map') {
-        const eastM = Number(anchorRelEastInput.value);
-        const northM = Number(anchorRelNorthInput.value);
+        const eastM = Number(relEastInput.value);
+        const northM = Number(relNorthInput.value);
         if (!Number.isFinite(eastM) || !Number.isFinite(northM)) return null;
         return { eastM, northM, label: 'map pick (' + (eastM >= 0 ? '+' : '') + eastM.toFixed(1) + ' E, ' + (northM >= 0 ? '+' : '') + northM.toFixed(1) + ' N m)' };
       }
       return null;
+    }
+
+    function formatChmBadge(eM, nM) {
+      const inMap = Math.abs(eM) <= MAP_DATA.halfSpanM && Math.abs(nM) <= MAP_DATA.halfSpanM;
+      return inMap ? sampleChm(eM, nM).toFixed(2) + ' m CHM' : 'outside 40×40 m frame';
     }
 
     function syncOffsetUiState() {
@@ -816,31 +984,81 @@ function renderLocalHtmlPage(
       newSpotIdWrap.style.display = isNew ? 'flex' : 'none';
       const aMode = anchorModeSel.value;
       cornerAnchorWrap.style.display = aMode === 'corner' ? 'flex' : 'none';
+      anchorASpotWrap.style.display = aMode === 'spot' ? 'flex' : 'none';
       manualLatWrap.style.display = aMode === 'manual' ? 'flex' : 'none';
       manualLonWrap.style.display = aMode === 'manual' ? 'flex' : 'none';
-      const isPolar = offsetModeSel.value === 'polar';
-      cartEastWrap.style.display = isPolar ? 'none' : 'flex';
-      cartNorthWrap.style.display = isPolar ? 'none' : 'flex';
+
+      const oMode = offsetModeSel.value;
+      const isPolar = oMode === 'polar';
+      const isTrilat = oMode === 'trilateration';
+      cartEastWrap.style.display = oMode === 'cartesian' ? 'flex' : 'none';
+      cartNorthWrap.style.display = oMode === 'cartesian' ? 'flex' : 'none';
       polarDistWrap.style.display = isPolar ? 'flex' : 'none';
       polarBearingWrap.style.display = isPolar ? 'flex' : 'none';
 
-      const anc = getActiveAnchorEnu();
-      const delta = computeOffsetDelta();
-      if (aMode === 'manual') {
-        offsetPreviewText.textContent = delta
-          ? 'Manual anchor + offset (ΔE=' + (delta.dE >= 0 ? '+' : '') + delta.dE.toFixed(2) + ' m, ΔN=' + (delta.dN >= 0 ? '+' : '') + delta.dN.toFixed(2) + ' m) will be solved server-side.'
-          : 'Enter valid anchor lat/lon and offset values.';
-      } else if (anc && delta) {
-        const te = anc.eastM + delta.dE;
-        const tn = anc.northM + delta.dN;
-        const inMap = Math.abs(te) <= MAP_DATA.halfSpanM && Math.abs(tn) <= MAP_DATA.halfSpanM;
-        const chm = inMap ? sampleChm(te, tn).toFixed(2) + ' m CHM' : 'outside 40×40 m map frame';
-        offsetPreviewText.textContent =
-          'Preview from ' + anc.label + ' → target (' + (te >= 0 ? '+' : '') + te.toFixed(2) + ' E, ' + (tn >= 0 ? '+' : '') + tn.toFixed(2) + ' N m; ' + chm + ')';
+      const bMode = anchorBModeSel.value;
+      distAWrap.style.display = isTrilat ? 'flex' : 'none';
+      anchorBModeWrap.style.display = isTrilat ? 'flex' : 'none';
+      cornerBAnchorWrap.style.display = isTrilat && bMode === 'corner' ? 'flex' : 'none';
+      anchorBSpotWrap.style.display = isTrilat && bMode === 'spot' ? 'flex' : 'none';
+      manualBLatWrap.style.display = isTrilat && bMode === 'manual' ? 'flex' : 'none';
+      manualBLonWrap.style.display = isTrilat && bMode === 'manual' ? 'flex' : 'none';
+      distBWrap.style.display = isTrilat ? 'flex' : 'none';
+      trilatPickTargetRow.style.display = isTrilat ? 'flex' : 'none';
+      trilatChoicesBox.style.display = isTrilat ? 'flex' : 'none';
+
+      offsetPreviewText.className = 'offset-preview';
+      const ancA = getAnchorEnuFor(aMode, cornerAnchorSel.value, anchorASpotSel.value, anchorRelEastInput, anchorRelNorthInput);
+
+      if (isTrilat) {
+        const ancB = getAnchorEnuFor(bMode, cornerBAnchorSel.value, anchorBSpotSel.value, anchorBRelEastInput, anchorBRelNorthInput);
+        if (aMode === 'manual' || bMode === 'manual') {
+          chosenLeftLabel.textContent = 'Option 1 (left — solved on submit for manual lat/lon)';
+          chosenRightLabel.textContent = 'Option 2 (right — solved on submit for manual lat/lon)';
+          offsetPreviewText.textContent = 'Manual lat/lon trilateration intersection will be computed server-side.';
+        } else if (!ancA || !ancB) {
+          chosenLeftLabel.textContent = 'Option 1 (left)';
+          chosenRightLabel.textContent = 'Option 2 (right)';
+          offsetPreviewText.textContent = 'Select or click Anchor A and Anchor B on the map to preview two-distance circles.';
+        } else {
+          const da = Number(distAMInput.value);
+          const db = Number(distBMInput.value);
+          const res = solveTrilatEnu(ancA.eastM, ancA.northM, da, ancB.eastM, ancB.northM, db);
+          if (!res.ok) {
+            chosenLeftLabel.textContent = 'Option 1 (left — no intersection)';
+            chosenRightLabel.textContent = 'Option 2 (right — no intersection)';
+            offsetPreviewText.className = 'offset-preview error';
+            offsetPreviewText.textContent = res.reason;
+          } else {
+            const c1 = res.candidates[0];
+            const c2 = res.candidates[1];
+            chosenLeftLabel.textContent =
+              'Option 1 (left · ' + c1.compassLabel + '): (' + (c1.eastM >= 0 ? '+' : '') + c1.eastM.toFixed(2) + ' E, ' + (c1.northM >= 0 ? '+' : '') + c1.northM.toFixed(2) + ' N m; ' + formatChmBadge(c1.eastM, c1.northM) + ')';
+            chosenRightLabel.textContent =
+              'Option 2 (right · ' + c2.compassLabel + '): (' + (c2.eastM >= 0 ? '+' : '') + c2.eastM.toFixed(2) + ' E, ' + (c2.northM >= 0 ? '+' : '') + c2.northM.toFixed(2) + ' N m; ' + formatChmBadge(c2.eastM, c2.northM) + ')';
+            const sel = chosenRightRadio.checked ? c2 : c1;
+            const num = chosenRightRadio.checked ? '2' : '1';
+            offsetPreviewText.textContent =
+              'Baseline A–B = ' + res.baselineM.toFixed(2) + ' m' + (res.tangent ? ' (tangent)' : '') +
+              ' · Selected Option ' + num + ' (' + sel.compassLabel + '): (' + (sel.eastM >= 0 ? '+' : '') + sel.eastM.toFixed(2) + ' E, ' + (sel.northM >= 0 ? '+' : '') + sel.northM.toFixed(2) + ' N m; ' + formatChmBadge(sel.eastM, sel.northM) + '). Click pin 1 or 2 on map to switch.';
+          }
+        }
       } else {
-        offsetPreviewText.textContent = aMode === 'map'
-          ? 'Click anywhere on the 40×40 m map to set the anchor point.'
-          : 'Select a building corner anchor to preview.';
+        const delta = computeOffsetDelta();
+        if (aMode === 'manual') {
+          offsetPreviewText.textContent = delta
+            ? 'Manual anchor + offset (ΔE=' + (delta.dE >= 0 ? '+' : '') + delta.dE.toFixed(2) + ' m, ΔN=' + (delta.dN >= 0 ? '+' : '') + delta.dN.toFixed(2) + ' m) will be solved server-side.'
+            : 'Enter valid anchor lat/lon and offset values.';
+        } else if (ancA && delta) {
+          const te = ancA.eastM + delta.dE;
+          const tn = ancA.northM + delta.dN;
+          offsetPreviewText.textContent =
+            'Preview from ' + ancA.label + ' → target (' + (te >= 0 ? '+' : '') + te.toFixed(2) + ' E, ' + (tn >= 0 ? '+' : '') + tn.toFixed(2) + ' N m; ' + formatChmBadge(te, tn) + ')';
+        } else {
+          offsetPreviewText.textContent = aMode === 'map'
+            ? 'Click anywhere on the 40×40 m map to set Anchor A.'
+            : 'Select an Anchor A corner or existing spot to preview.';
+        }
       }
       renderOverlays();
     }
@@ -920,36 +1138,124 @@ function renderLocalHtmlPage(
         tbody.appendChild(tr);
       }
 
-      const anc = getActiveAnchorEnu();
-      const delta = computeOffsetDelta();
-      if (anc) {
-        const ax = toX(anc.eastM);
-        const ay = toY(anc.northM);
-        overlayGroup.appendChild(el('line', { x1: ax - 7, y1: ay, x2: ax + 7, y2: ay, stroke: '#0072B2', 'stroke-width': 2.2 }));
-        overlayGroup.appendChild(el('line', { x1: ax, y1: ay - 7, x2: ax, y2: ay + 7, stroke: '#0072B2', 'stroke-width': 2.2 }));
-        if (delta) {
-          const te = anc.eastM + delta.dE;
-          const tn = anc.northM + delta.dN;
-          const tx = toX(te);
-          const ty = toY(tn);
-          overlayGroup.appendChild(el('line', { x1: ax, y1: ay, x2: tx, y2: ty, stroke: '#0072B2', 'stroke-width': 2, 'stroke-dasharray': '4 3' }));
-          overlayGroup.appendChild(el('polygon', {
-            points: tx + ',' + (ty - 7) + ' ' + (tx + 7) + ',' + ty + ' ' + tx + ',' + (ty + 7) + ' ' + (tx - 7) + ',' + ty,
-            fill: '#D55E00',
-            stroke: '#000',
-            'stroke-width': 1.8,
-          }));
-          overlayGroup.appendChild(el('text', {
-            x: tx,
-            y: ty - 10,
-            'text-anchor': 'middle',
-            'font-size': 10,
-            'font-weight': 700,
-            fill: '#D55E00',
-            stroke: '#fff',
-            'stroke-width': 3,
-            'paint-order': 'stroke',
-          }, 'offset target'));
+      const ancA = getAnchorEnuFor(anchorModeSel.value, cornerAnchorSel.value, anchorASpotSel.value, anchorRelEastInput, anchorRelNorthInput);
+      const clippedOverlay = el('g', { 'clip-path': 'url(#serveCanopyClip)' });
+      overlayGroup.appendChild(clippedOverlay);
+
+      if (offsetModeSel.value === 'trilateration') {
+        const ancB = getAnchorEnuFor(anchorBModeSel.value, cornerBAnchorSel.value, anchorBSpotSel.value, anchorBRelEastInput, anchorBRelNorthInput);
+        const da = Number(distAMInput.value);
+        const db = Number(distBMInput.value);
+        if (ancA) {
+          const ax = toX(ancA.eastM);
+          const ay = toY(ancA.northM);
+          if (Number.isFinite(da) && da > 0) {
+            clippedOverlay.appendChild(el('circle', {
+              cx: ax,
+              cy: ay,
+              r: (da * pxPerM).toFixed(1),
+              fill: 'none',
+              stroke: '#0072B2',
+              'stroke-width': 1.5,
+              'stroke-opacity': 0.7,
+              'stroke-dasharray': '5 4',
+            }));
+          }
+          overlayGroup.appendChild(el('line', { x1: ax - 7, y1: ay, x2: ax + 7, y2: ay, stroke: '#0072B2', 'stroke-width': 2.2 }));
+          overlayGroup.appendChild(el('line', { x1: ax, y1: ay - 7, x2: ax, y2: ay + 7, stroke: '#0072B2', 'stroke-width': 2.2 }));
+          overlayGroup.appendChild(el('text', { x: ax + 7, y: ay - 6, 'font-size': 10, 'font-weight': 700, fill: '#0072B2', stroke: '#fff', 'stroke-width': 2.5, 'paint-order': 'stroke' }, 'A'));
+        }
+        if (ancB) {
+          const bx = toX(ancB.eastM);
+          const by = toY(ancB.northM);
+          if (Number.isFinite(db) && db > 0) {
+            clippedOverlay.appendChild(el('circle', {
+              cx: bx,
+              cy: by,
+              r: (db * pxPerM).toFixed(1),
+              fill: 'none',
+              stroke: '#009E73',
+              'stroke-width': 1.5,
+              'stroke-opacity': 0.7,
+              'stroke-dasharray': '5 4',
+            }));
+          }
+          overlayGroup.appendChild(el('line', { x1: bx - 7, y1: by, x2: bx + 7, y2: by, stroke: '#009E73', 'stroke-width': 2.2 }));
+          overlayGroup.appendChild(el('line', { x1: bx, y1: by - 7, x2: bx, y2: by + 7, stroke: '#009E73', 'stroke-width': 2.2 }));
+          overlayGroup.appendChild(el('text', { x: bx + 7, y: by - 6, 'font-size': 10, 'font-weight': 700, fill: '#009E73', stroke: '#fff', 'stroke-width': 2.5, 'paint-order': 'stroke' }, 'B'));
+        }
+        if (ancA && ancB) {
+          const tri = solveTrilatEnu(ancA.eastM, ancA.northM, da, ancB.eastM, ancB.northM, db);
+          if (tri.ok) {
+            const selectedSide = chosenRightRadio.checked ? 'right' : 'left';
+            tri.candidates.forEach((cand, idx) => {
+              const num = idx + 1;
+              const isSel = cand.side === selectedSide;
+              const cx = toX(cand.eastM);
+              const cy = toY(cand.northM);
+              if (isSel) {
+                clippedOverlay.appendChild(el('line', { x1: toX(ancA.eastM), y1: toY(ancA.northM), x2: cx, y2: cy, stroke: '#0072B2', 'stroke-width': 1.5, 'stroke-dasharray': '3 3' }));
+                clippedOverlay.appendChild(el('line', { x1: toX(ancB.eastM), y1: toY(ancB.northM), x2: cx, y2: cy, stroke: '#009E73', 'stroke-width': 1.5, 'stroke-dasharray': '3 3' }));
+              }
+              const pin = el('g', { class: 'trilat-pin' });
+              pin.appendChild(el('circle', {
+                cx,
+                cy,
+                r: isSel ? 9 : 7.5,
+                fill: isSel ? '#D55E00' : '#ffffff',
+                stroke: '#000',
+                'stroke-width': isSel ? 2.4 : 1.6,
+              }));
+              pin.appendChild(el('text', {
+                x: cx,
+                y: cy + 3.5,
+                'text-anchor': 'middle',
+                'font-size': 10.5,
+                'font-weight': 700,
+                fill: isSel ? '#ffffff' : '#000000',
+              }, String(num)));
+              pin.appendChild(el('title', {}, 'Option ' + num + ' (' + cand.side + ' · ' + cand.compassLabel + ')'));
+              pin.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (cand.side === 'right') chosenRightRadio.checked = true;
+                else chosenLeftRadio.checked = true;
+                syncOffsetUiState();
+              });
+              overlayGroup.appendChild(pin);
+            });
+          }
+        }
+      } else {
+        const delta = computeOffsetDelta();
+        if (ancA) {
+          const ax = toX(ancA.eastM);
+          const ay = toY(ancA.northM);
+          overlayGroup.appendChild(el('line', { x1: ax - 7, y1: ay, x2: ax + 7, y2: ay, stroke: '#0072B2', 'stroke-width': 2.2 }));
+          overlayGroup.appendChild(el('line', { x1: ax, y1: ay - 7, x2: ax, y2: ay + 7, stroke: '#0072B2', 'stroke-width': 2.2 }));
+          if (delta) {
+            const te = ancA.eastM + delta.dE;
+            const tn = ancA.northM + delta.dN;
+            const tx = toX(te);
+            const ty = toY(tn);
+            clippedOverlay.appendChild(el('line', { x1: ax, y1: ay, x2: tx, y2: ty, stroke: '#0072B2', 'stroke-width': 2, 'stroke-dasharray': '4 3' }));
+            overlayGroup.appendChild(el('polygon', {
+              points: tx + ',' + (ty - 7) + ' ' + (tx + 7) + ',' + ty + ' ' + tx + ',' + (ty + 7) + ' ' + (tx - 7) + ',' + ty,
+              fill: '#D55E00',
+              stroke: '#000',
+              'stroke-width': 1.8,
+            }));
+            overlayGroup.appendChild(el('text', {
+              x: tx,
+              y: ty - 10,
+              'text-anchor': 'middle',
+              'font-size': 10,
+              'font-weight': 700,
+              fill: '#D55E00',
+              stroke: '#fff',
+              'stroke-width': 3,
+              'paint-order': 'stroke',
+            }, 'offset target'));
+          }
         }
       }
     }
@@ -994,14 +1300,21 @@ function renderLocalHtmlPage(
     });
 
     svg.addEventListener('click', (ev) => {
-      if (anchorModeSel.value !== 'map') return;
+      const assignB = offsetModeSel.value === 'trilateration' && pickTargetBRadio.checked;
+      const targetMode = assignB ? anchorBModeSel.value : anchorModeSel.value;
+      if (targetMode !== 'map') return;
       const rect = svg.getBoundingClientRect();
       const svgX = ((ev.clientX - rect.left) / rect.width) * 460;
       const svgY = ((ev.clientY - rect.top) / rect.height) * 460;
       const eM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromX(svgX) * 2) / 2).toFixed(2))));
       const nM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromY(svgY) * 2) / 2).toFixed(2))));
-      anchorRelEastInput.value = String(eM);
-      anchorRelNorthInput.value = String(nM);
+      if (assignB) {
+        anchorBRelEastInput.value = String(eM);
+        anchorBRelNorthInput.value = String(nM);
+      } else {
+        anchorRelEastInput.value = String(eM);
+        anchorRelNorthInput.value = String(nM);
+      }
       syncOffsetUiState();
     });
 
@@ -1014,10 +1327,35 @@ function renderLocalHtmlPage(
       syncOffsetUiState();
     });
 
+    cornerBAnchorSel.addEventListener('change', () => {
+      const anc = (MAP_DATA.anchors || []).find((a) => a.id === cornerBAnchorSel.value);
+      if (anc) {
+        anchorBRelEastInput.value = String(anc.relEastM);
+        anchorBRelNorthInput.value = String(anc.relNorthM);
+      }
+      syncOffsetUiState();
+    });
+
+    anchorModeSel.addEventListener('change', () => {
+      if (anchorModeSel.value === 'map') pickTargetARadio.checked = true;
+      syncOffsetUiState();
+    });
+    anchorBModeSel.addEventListener('change', () => {
+      if (anchorBModeSel.value === 'map') pickTargetBRadio.checked = true;
+      syncOffsetUiState();
+    });
+
     for (const ctrl of [
       targetSpotSel,
-      anchorModeSel,
+      anchorASpotSel,
       offsetModeSel,
+      anchorBSpotSel,
+      distAMInput,
+      distBMInput,
+      chosenLeftRadio,
+      chosenRightRadio,
+      pickTargetARadio,
+      pickTargetBRadio,
       offsetEastInput,
       offsetNorthInput,
       offsetDistInput,
@@ -1228,54 +1566,80 @@ async function runServe(): Promise<void> {
               throw new Error('Provide a target spot or non-empty new spot ID.');
             }
 
-            const anchorModeRaw = params.get('anchorMode') ?? 'corner';
-            const anchorMode =
-              anchorModeRaw === 'manual' || anchorModeRaw === 'map' ? anchorModeRaw : 'corner';
-
-            let anchorLat: number;
-            let anchorLon: number;
-            let anchorSource: 'building-corner' | 'map-pick' | 'manual-latlon';
-            let anchorLabel: string | undefined;
-
-            if (anchorMode === 'corner') {
-              const cornerId = (params.get('cornerId') ?? '').trim();
-              const currentPayload = await buildInteractiveMapPayload(
-                state.loadedSpots,
-                state.clips,
-                state.buildings,
-                mapCenterLat,
-                mapCenterLon,
-              );
-              const matched = currentPayload.anchors.find((a) => a.id === cornerId);
-              if (matched) {
-                anchorLat = matched.lat;
-                anchorLon = matched.lon;
-                anchorLabel = matched.label;
-              } else {
-                const relE = Number(params.get('anchorRelEastM'));
-                const relN = Number(params.get('anchorRelNorthM'));
+            let cachedMapPayload: InteractiveMapPayload | null = null;
+            const resolveAnchor = async (opts: {
+              tag: string;
+              modeRaw: string;
+              cornerId: string;
+              spotIdRef: string;
+              relEastRaw: string | null;
+              relNorthRaw: string | null;
+              manualLatRaw: string | null;
+              manualLonRaw: string | null;
+            }): Promise<{
+              lat: number;
+              lon: number;
+              source: string;
+              label?: string;
+            }> => {
+              const mode =
+                opts.modeRaw === 'spot' || opts.modeRaw === 'map' || opts.modeRaw === 'manual'
+                  ? opts.modeRaw
+                  : 'corner';
+              if (mode === 'corner') {
+                cachedMapPayload ??= await buildInteractiveMapPayload(
+                  state.loadedSpots,
+                  state.clips,
+                  state.buildings,
+                  mapCenterLat,
+                  mapCenterLon,
+                );
+                const matched = cachedMapPayload.anchors.find((a) => a.id === opts.cornerId.trim());
+                if (matched) {
+                  return {
+                    lat: matched.lat,
+                    lon: matched.lon,
+                    source: 'building-corner',
+                    label: matched.label,
+                  };
+                }
+                const relE = Number(opts.relEastRaw);
+                const relN = Number(opts.relNorthRaw);
                 if (!Number.isFinite(relE) || !Number.isFinite(relN)) {
-                  throw new Error('Selected building corner not found.');
+                  throw new Error(`Selected building corner for ${opts.tag} not found.`);
                 }
                 const ll = geodata.enuToLatLon(relE, relN, mapCenterLat, mapCenterLon);
-                anchorLat = ll.latDeg;
-                anchorLon = ll.lonDeg;
+                return { lat: ll.latDeg, lon: ll.lonDeg, source: 'building-corner' };
               }
-              anchorSource = 'building-corner';
-            } else if (anchorMode === 'map') {
-              const relE = Number(params.get('anchorRelEastM'));
-              const relN = Number(params.get('anchorRelNorthM'));
-              if (!Number.isFinite(relE) || !Number.isFinite(relN)) {
-                throw new Error('Invalid map anchor coordinates.');
+              if (mode === 'spot') {
+                const freshSpots = loadTestSpots();
+                const ref = freshSpots.find((s) => s.id === opts.spotIdRef.trim());
+                if (!ref) {
+                  throw new Error(`Selected existing spot "${opts.spotIdRef}" for ${opts.tag} not found.`);
+                }
+                return {
+                  lat: ref.lat,
+                  lon: ref.lon,
+                  source: 'existing-spot',
+                  label: `spot ${ref.id}`,
+                };
               }
-              const ll = geodata.enuToLatLon(relE, relN, mapCenterLat, mapCenterLon);
-              anchorLat = ll.latDeg;
-              anchorLon = ll.lonDeg;
-              anchorLabel = `map pick (${relE >= 0 ? '+' : ''}${relE.toFixed(1)} E, ${relN >= 0 ? '+' : ''}${relN.toFixed(1)} N m)`;
-              anchorSource = 'map-pick';
-            } else {
-              const lat = Number(params.get('manualLat'));
-              const lon = Number(params.get('manualLon'));
+              if (mode === 'map') {
+                const relE = Number(opts.relEastRaw);
+                const relN = Number(opts.relNorthRaw);
+                if (!Number.isFinite(relE) || !Number.isFinite(relN)) {
+                  throw new Error(`Invalid map anchor coordinates for ${opts.tag}.`);
+                }
+                const ll = geodata.enuToLatLon(relE, relN, mapCenterLat, mapCenterLon);
+                return {
+                  lat: ll.latDeg,
+                  lon: ll.lonDeg,
+                  source: 'map-pick',
+                  label: `map pick (${relE >= 0 ? '+' : ''}${relE.toFixed(1)} E, ${relN >= 0 ? '+' : ''}${relN.toFixed(1)} N m)`,
+                };
+              }
+              const lat = Number(opts.manualLatRaw);
+              const lon = Number(opts.manualLonRaw);
               if (
                 !Number.isFinite(lat) ||
                 !Number.isFinite(lon) ||
@@ -1284,51 +1648,121 @@ async function runServe(): Promise<void> {
                 lon < -180 ||
                 lon > 180
               ) {
-                throw new Error('Manual anchor lat/lon must be finite valid WGS84 degrees.');
+                throw new Error(`Manual ${opts.tag} lat/lon must be finite valid WGS84 degrees.`);
               }
-              anchorLat = lat;
-              anchorLon = lon;
-              anchorLabel = 'manual lat/lon';
-              anchorSource = 'manual-latlon';
-            }
+              return { lat, lon, source: 'manual-latlon', label: 'manual lat/lon' };
+            };
+
+            const anchorA = await resolveAnchor({
+              tag: 'Anchor A',
+              modeRaw: params.get('anchorMode') ?? 'corner',
+              cornerId: params.get('cornerId') ?? '',
+              spotIdRef: params.get('anchorASpotId') ?? '',
+              relEastRaw: params.get('anchorRelEastM'),
+              relNorthRaw: params.get('anchorRelNorthM'),
+              manualLatRaw: params.get('manualLat'),
+              manualLonRaw: params.get('manualLon'),
+            });
 
             const offsetModeRaw = params.get('offsetMode') ?? 'cartesian';
-            const offsetMode = offsetModeRaw === 'polar' ? 'polar' : 'cartesian';
-            const offsetInput =
-              offsetMode === 'polar'
-                ? ({
-                    mode: 'polar',
-                    distanceM: Number(params.get('offsetDistanceM')),
-                    bearingDeg: Number(params.get('offsetBearingDeg')),
-                  } as const)
-                : ({
-                    mode: 'cartesian',
-                    eastM: Number(params.get('offsetEastM')),
-                    northM: Number(params.get('offsetNorthM')),
-                  } as const);
-
-            const placed = geodata.computePointFromKnownOffset(anchorLat, anchorLon, offsetInput);
+            const offsetMode =
+              offsetModeRaw === 'polar' || offsetModeRaw === 'trilateration'
+                ? offsetModeRaw
+                : 'cartesian';
             const existing = state.loadedSpots.find((s) => s.id === spotId);
-            const placement: SpotPlacementMetadata = {
-              ...(anchorLabel ? { anchorLabel } : {}),
-              anchorLat,
-              anchorLon,
-              mode: offsetMode,
-              eastM: placed.eastM,
-              northM: placed.northM,
-              ...(offsetInput.mode === 'polar'
-                ? {
-                    distanceM: offsetInput.distanceM,
-                    bearingDeg: offsetInput.bearingDeg,
-                  }
-                : {}),
-            };
+
+            let placedLat: number;
+            let placedLon: number;
+            let placement: SpotPlacementMetadata;
+            let statusDetail: string;
+
+            if (offsetMode === 'trilateration') {
+              const anchorB = await resolveAnchor({
+                tag: 'Anchor B',
+                modeRaw: params.get('anchorBMode') ?? 'corner',
+                cornerId: params.get('cornerBId') ?? '',
+                spotIdRef: params.get('anchorBSpotId') ?? '',
+                relEastRaw: params.get('anchorBRelEastM'),
+                relNorthRaw: params.get('anchorBRelNorthM'),
+                manualLatRaw: params.get('manualBLat'),
+                manualLonRaw: params.get('manualBLon'),
+              });
+              const distAM = Number(params.get('distAM'));
+              const distBM = Number(params.get('distBM'));
+              const tri = geodata.solveTwoDistanceTrilateration(
+                anchorA.lat,
+                anchorA.lon,
+                distAM,
+                anchorB.lat,
+                anchorB.lon,
+                distBM,
+              );
+              if (!tri.ok) {
+                throw new Error(tri.reason);
+              }
+              const chosenSide = params.get('chosenSide') === 'right' ? 'right' : 'left';
+              const cand =
+                tri.candidates.find((c) => c.side === chosenSide) ?? tri.candidates[0];
+              placedLat = cand.lat;
+              placedLon = cand.lon;
+              placement = {
+                ...(anchorA.label ? { anchorLabel: anchorA.label } : {}),
+                anchorLat: anchorA.lat,
+                anchorLon: anchorA.lon,
+                mode: 'trilateration',
+                eastM: cand.eastM,
+                northM: cand.northM,
+                ...(anchorB.label ? { anchorBLabel: anchorB.label } : {}),
+                anchorBLat: anchorB.lat,
+                anchorBLon: anchorB.lon,
+                distAM,
+                distBM,
+                chosenSide,
+              };
+              statusDetail = `via trilateration (${chosenSide}, ${cand.compassLabel}; ΔE=${cand.eastM >= 0 ? '+' : ''}${cand.eastM.toFixed(2)} m, ΔN=${cand.northM >= 0 ? '+' : ''}${cand.northM.toFixed(2)} m from A; residual ${cand.residualM.toFixed(4)} m)`;
+            } else {
+              const offsetInput =
+                offsetMode === 'polar'
+                  ? ({
+                      mode: 'polar',
+                      distanceM: Number(params.get('offsetDistanceM')),
+                      bearingDeg: Number(params.get('offsetBearingDeg')),
+                    } as const)
+                  : ({
+                      mode: 'cartesian',
+                      eastM: Number(params.get('offsetEastM')),
+                      northM: Number(params.get('offsetNorthM')),
+                    } as const);
+
+              const placed = geodata.computePointFromKnownOffset(
+                anchorA.lat,
+                anchorA.lon,
+                offsetInput,
+              );
+              placedLat = placed.lat;
+              placedLon = placed.lon;
+              placement = {
+                ...(anchorA.label ? { anchorLabel: anchorA.label } : {}),
+                anchorLat: anchorA.lat,
+                anchorLon: anchorA.lon,
+                mode: offsetMode,
+                eastM: placed.eastM,
+                northM: placed.northM,
+                ...(offsetInput.mode === 'polar'
+                  ? {
+                      distanceM: offsetInput.distanceM,
+                      bearingDeg: offsetInput.bearingDeg,
+                    }
+                  : {}),
+              };
+              statusDetail = `via ${anchorA.source} offset (ΔE=${placed.eastM >= 0 ? '+' : ''}${placed.eastM.toFixed(2)} m, ΔN=${placed.northM >= 0 ? '+' : ''}${placed.northM.toFixed(2)} m)`;
+            }
 
             upsertSpotWithOffset({
               id: spotId,
               label: newSpotLabel || existing?.label || spotId,
-              lat: placed.lat,
-              lon: placed.lon,
+              lat: placedLat,
+              lon: placedLon,
               placement,
               tz: existing?.tz ?? 'America/Toronto',
               ...(existing?.heightAboveGroundM !== undefined
@@ -1340,7 +1774,7 @@ async function runServe(): Promise<void> {
             if (fs.existsSync(cachedMaskPath)) fs.unlinkSync(cachedMaskPath);
             state = await loadSpotsAndMasks(true);
             const html = await getPageHtml(
-              `Placed "${spotId}" via ${anchorSource} offset (ΔE=${placed.eastM >= 0 ? '+' : ''}${placed.eastM.toFixed(2)} m, ΔN=${placed.northM >= 0 ? '+' : ''}${placed.northM.toFixed(2)} m) and recomputed masks.`,
+              `Placed "${spotId}" ${statusDetail} and recomputed masks.`,
             );
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
             res.end(html);

@@ -26,6 +26,7 @@ import {
   computePointFromKnownOffset,
   computeSevenDayForecast,
   estimateTauBeamFromLightMeter,
+  solveTwoDistanceTrilateration,
   type BuildingFootprint,
   type SurfaceGrid,
 } from '../../src/geodata';
@@ -66,22 +67,47 @@ const WGS84_A = 6_378_137.0;
 const WGS84_F = 1 / 298.257223563;
 const WGS84_E2 = WGS84_F * (2 - WGS84_F);
 
+function wgs84ToEcef(latDeg: number, lonDeg: number): [number, number, number] {
+  const lat = latDeg * D2R;
+  const lon = lonDeg * D2R;
+  const sinLat = Math.sin(lat);
+  const cosLat = Math.cos(lat);
+  const nu = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  return [
+    nu * cosLat * Math.cos(lon),
+    nu * cosLat * Math.sin(lon),
+    nu * (1 - WGS84_E2) * sinLat,
+  ];
+}
+
 function independentEnuToLatLon(
   eastM: number,
   northM: number,
   anchorLat: number,
   anchorLon: number,
 ): { lat: number; lon: number } {
-  const phi = anchorLat * D2R;
-  const sinPhi = Math.sin(phi);
-  const cosPhi = Math.cos(phi);
-  const denom = 1 - WGS84_E2 * sinPhi * sinPhi;
-  const nu = WGS84_A / Math.sqrt(denom);
-  const rho = (WGS84_A * (1 - WGS84_E2)) / Math.pow(denom, 1.5);
-  return {
-    lat: anchorLat + (northM / rho) * R2D,
-    lon: anchorLon + (eastM / (nu * cosPhi)) * R2D,
-  };
+  const [x0, y0, z0] = wgs84ToEcef(anchorLat, anchorLon);
+  const lat0 = anchorLat * D2R;
+  const lon0 = anchorLon * D2R;
+  const sinLat = Math.sin(lat0);
+  const cosLat = Math.cos(lat0);
+  const sinLon = Math.sin(lon0);
+  const cosLon = Math.cos(lon0);
+  const dx = -sinLon * eastM - sinLat * cosLon * northM;
+  const dy = cosLon * eastM - sinLat * sinLon * northM;
+  const dz = cosLat * northM;
+  const x = x0 + dx;
+  const y = y0 + dy;
+  const z = z0 + dz;
+  const lon = Math.atan2(y, x);
+  const p = Math.hypot(x, y);
+  let lat = Math.atan2(z, p * (1 - WGS84_E2));
+  for (let i = 0; i < 6; i++) {
+    const s = Math.sin(lat);
+    const nu = WGS84_A / Math.sqrt(1 - WGS84_E2 * s * s);
+    lat = Math.atan2(z + WGS84_E2 * nu * s, p);
+  }
+  return { lat: lat * R2D, lon: lon * R2D };
 }
 
 function independentLatLonToEnu(
@@ -90,15 +116,20 @@ function independentLatLonToEnu(
   anchorLat: number,
   anchorLon: number,
 ): { eastM: number; northM: number } {
-  const phi = anchorLat * D2R;
-  const sinPhi = Math.sin(phi);
-  const cosPhi = Math.cos(phi);
-  const denom = 1 - WGS84_E2 * sinPhi * sinPhi;
-  const nu = WGS84_A / Math.sqrt(denom);
-  const rho = (WGS84_A * (1 - WGS84_E2)) / Math.pow(denom, 1.5);
+  const [x, y, z] = wgs84ToEcef(lat, lon);
+  const [x0, y0, z0] = wgs84ToEcef(anchorLat, anchorLon);
+  const dx = x - x0;
+  const dy = y - y0;
+  const dz = z - z0;
+  const lat0 = anchorLat * D2R;
+  const lon0 = anchorLon * D2R;
+  const sinLat = Math.sin(lat0);
+  const cosLat = Math.cos(lat0);
+  const sinLon = Math.sin(lon0);
+  const cosLon = Math.cos(lon0);
   return {
-    eastM: (lon - anchorLon) * D2R * nu * cosPhi,
-    northM: (lat - anchorLat) * D2R * rho,
+    eastM: -sinLon * dx + cosLon * dy,
+    northM: -sinLat * cosLon * dx - sinLat * sinLon * dy + cosLat * dz,
   };
 }
 
@@ -2279,6 +2310,323 @@ describe('Independent Verification — Phase 3B', () => {
 
     console.info(
       `[verify 3B.10 dec8-10+jun21+offset+tau] dec9=${pureRows[1]!.filteredArrive}–${pureRows[1]!.filteredLeave}(${pureRows[1]!.filteredHours}h) jun21Filtered=${jun21Rows[0]!.filteredHours}h cartErr=${cartErrM.toFixed(4)}m polarErr=${polarErrM.toFixed(4)}m diffSub=${diffSub.tauBeamEst.toFixed(4)} deconv=${deconv.tauBeamEst.toFixed(4)} liveFootprints=${liveFootprintSource}`,
+    );
+  });
+
+  it('3B.11 solveTwoDistanceTrilateration: 3-4-5 & rotated triangles, tangent case, opposite sides, residual <= 0.02 m, & invalid rejections', () => {
+    const anchorA = { lat: PICTON_SPOT.lat, lon: PICTON_SPOT.lon };
+
+    // 1. 3-4-5 right triangle (30 m, 40 m, 50 m due East baseline)
+    const bEast = independentEnuToLatLon(50.0, 0.0, anchorA.lat, anchorA.lon);
+    const tri1 = solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 30.0, bEast.lat, bEast.lon, 40.0);
+    expect(tri1.ok).toBe(true);
+    if (!tri1.ok) throw new Error('expected ok');
+    expect(tri1.tangent).toBe(false);
+    expect(Math.abs(tri1.baselineM - 50.0)).toBeLessThanOrEqual(0.02);
+
+    const b1Enu = independentLatLonToEnu(bEast.lat, bEast.lon, anchorA.lat, anchorA.lon);
+    const left1 = tri1.candidates.find((c) => c.side === 'left')!;
+    const right1 = tri1.candidates.find((c) => c.side === 'right')!;
+    expect(left1).toBeDefined();
+    expect(right1).toBeDefined();
+
+    for (const [cand, expectedSign, distAExp, distBExp] of [
+      [left1, 1, 30.0, 40.0],
+      [right1, -1, 30.0, 40.0],
+    ] as const) {
+      const pA = independentLatLonToEnu(cand.lat, cand.lon, anchorA.lat, anchorA.lon);
+      const pB = independentLatLonToEnu(cand.lat, cand.lon, bEast.lat, bEast.lon);
+      const dA = Math.hypot(pA.eastM, pA.northM);
+      const dB = Math.hypot(pB.eastM, pB.northM);
+      expect(Math.abs(dA - distAExp)).toBeLessThanOrEqual(0.02);
+      expect(Math.abs(dB - distBExp)).toBeLessThanOrEqual(0.02);
+      expect(cand.residualM).toBeLessThanOrEqual(0.02);
+      const cross = b1Enu.eastM * pA.northM - b1Enu.northM * pA.eastM;
+      expect(Math.sign(cross)).toBe(expectedSign);
+    }
+
+    // 2. Rotated arbitrary baseline (eastM = 37.5, northM = -28.0, distA = 31.2, distB = 29.5)
+    const bRot = independentEnuToLatLon(37.5, -28.0, anchorA.lat, anchorA.lon);
+    const tri2 = solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 31.2, bRot.lat, bRot.lon, 29.5);
+    expect(tri2.ok).toBe(true);
+    if (!tri2.ok) throw new Error('expected ok');
+    expect(tri2.tangent).toBe(false);
+    const b2Enu = independentLatLonToEnu(bRot.lat, bRot.lon, anchorA.lat, anchorA.lon);
+    const left2 = tri2.candidates.find((c) => c.side === 'left')!;
+    const right2 = tri2.candidates.find((c) => c.side === 'right')!;
+    let maxErrM = 0;
+    for (const [cand, expectedSign] of [
+      [left2, 1],
+      [right2, -1],
+    ] as const) {
+      const pA = independentLatLonToEnu(cand.lat, cand.lon, anchorA.lat, anchorA.lon);
+      const pB = independentLatLonToEnu(cand.lat, cand.lon, bRot.lat, bRot.lon);
+      const errA = Math.abs(Math.hypot(pA.eastM, pA.northM) - 31.2);
+      const errB = Math.abs(Math.hypot(pB.eastM, pB.northM) - 29.5);
+      maxErrM = Math.max(maxErrM, errA, errB, cand.residualM);
+      expect(errA).toBeLessThanOrEqual(0.02);
+      expect(errB).toBeLessThanOrEqual(0.02);
+      expect(cand.residualM).toBeLessThanOrEqual(0.02);
+      const cross = b2Enu.eastM * pA.northM - b2Enu.northM * pA.eastM;
+      expect(Math.sign(cross)).toBe(expectedSign);
+    }
+
+    // 3. Tangent case: distAM + distBM === D (15.0 + 25.0 === 40.0)
+    const bTan = independentEnuToLatLon(24.0, 32.0, anchorA.lat, anchorA.lon); // hypot(24, 32) = 40.0
+    const tanRes = solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 15.0, bTan.lat, bTan.lon, 25.0);
+    expect(tanRes.ok).toBe(true);
+    if (!tanRes.ok) throw new Error('expected ok');
+    expect(tanRes.tangent).toBe(true);
+    const tanA0 = independentLatLonToEnu(tanRes.candidates[0].lat, tanRes.candidates[0].lon, anchorA.lat, anchorA.lon);
+    const tanA1 = independentLatLonToEnu(tanRes.candidates[1].lat, tanRes.candidates[1].lon, anchorA.lat, anchorA.lon);
+    const tanSepM = Math.hypot(tanA0.eastM - tanA1.eastM, tanA0.northM - tanA1.northM);
+    expect(tanSepM).toBeLessThanOrEqual(0.01);
+    expect(tanRes.candidates[0].residualM).toBeLessThanOrEqual(0.02);
+    expect(tanRes.candidates[1].residualM).toBeLessThanOrEqual(0.02);
+
+    // 4. Invalid / non-intersecting cases
+    expect(solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 10, bEast.lat, bEast.lon, 15).ok).toBe(false);
+    expect(solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 100, bEast.lat, bEast.lon, 10).ok).toBe(false);
+    expect(solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 10, anchorA.lat, anchorA.lon, 10).ok).toBe(false);
+    expect(solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 0, bEast.lat, bEast.lon, 50).ok).toBe(false);
+    expect(solveTwoDistanceTrilateration(anchorA.lat, anchorA.lon, 30, bEast.lat, bEast.lon, -5).ok).toBe(false);
+
+    console.info(
+      `[verify 3B.11 trilateration] tri1Base=${tri1.baselineM.toFixed(3)}m maxErr=${maxErrM.toFixed(5)}m tanSep=${tanSepM.toFixed(5)}m`,
+    );
+  });
+
+  it('3B.12 computeLocalTerrainTilt building exclusion: unfiltered localTiltRaw biased (>8°), excluded localTilt recovers flat (<0.5°) with excludedBuildingCells > 0', () => {
+    const baseElev = 80;
+    // Flat bare terrain everywhere EXCEPT a steep elevated building pad 3.5 m south of spot
+    // (inside footprint e in [-4, 4], n in [-7, -3.5], buffered +1 m out to n = -2.5 m inside 5 m tilt radius)
+    const biasedDtm = makeEnuGrid(20, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= -4.5 && e <= 4.5 && n >= -7.5 && n <= -2.5) {
+        return baseElev + 3.0;
+      }
+      return baseElev;
+    });
+    const padFootprint = makeEnuFootprintBox(
+      'building-pad-south',
+      -4,
+      4,
+      -7,
+      -3.5,
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+    );
+
+    const rawDirect = computeLocalTerrainTilt(PICTON_SPOT, biasedDtm, 5);
+    const exclDirect = computeLocalTerrainTilt(PICTON_SPOT, biasedDtm, 5, {
+      buildingFootprints: [padFootprint],
+      buildingBufferM: 1.0,
+    });
+    const analysis = analyzeSurface(PICTON_SPOT, biasedDtm, biasedDtm, {
+      buildingFootprints: [padFootprint],
+      buildingBufferM: 1.0,
+    });
+
+    expect(rawDirect.slopeDeg).toBeGreaterThan(8);
+    expect(analysis.localTiltRaw).toBeDefined();
+    expect(analysis.localTiltRaw!.slopeDeg).toBeCloseTo(rawDirect.slopeDeg, 4);
+
+    expect(exclDirect.slopeDeg).toBeLessThan(0.5);
+    expect(exclDirect.excludedBuildingCells).toBeGreaterThan(0);
+    expect(analysis.localTilt.slopeDeg).toBeLessThan(0.5);
+    expect(analysis.localTilt.excludedBuildingCells).toBeGreaterThan(0);
+    expect(analysis.localTilt.sampleCount + analysis.localTilt.excludedBuildingCells!).toBe(
+      analysis.localTiltRaw!.sampleCount,
+    );
+
+    console.info(
+      `[verify 3B.12 tiltExclusion] rawSlope=${analysis.localTiltRaw!.slopeDeg.toFixed(2)}° exclSlope=${analysis.localTilt.slopeDeg.toFixed(2)}° excludedCells=${analysis.localTilt.excludedBuildingCells}`,
+    );
+  });
+
+  it('3B.13 Live corridor reports audit: localTilt vs localTiltRaw, seasonalBenchmarks (Mar 20 leaf-off, Jun 21, Sep 22), & zero coord leaks', () => {
+    const reportsDir = resolve(process.cwd(), 'data/geodata/reports');
+    const spotsPath = resolve(process.cwd(), 'data/test-spots.json');
+    if (!existsSync(reportsDir) || !existsSync(spotsPath)) {
+      console.info('[verify 3B.13 liveBenchmarks] skipped (reports/spots absent)');
+      return;
+    }
+
+    const parsedSpots = JSON.parse(readFileSync(spotsPath, 'utf8')) as {
+      spots?: Array<{
+        id: string;
+        tz?: string;
+        lat: number;
+        lon: number;
+        originalLat?: number;
+        originalLon?: number;
+      }>;
+    };
+    const spotsList = parsedSpots.spots ?? [];
+    expect(spotsList.length).toBeGreaterThanOrEqual(2);
+    const spotsById = new Map(spotsList.map((s) => [s.id, s]));
+
+    const secretSubstrings: string[] = [];
+    for (const s of spotsList) {
+      for (const v of [s.lat, s.lon, s.originalLat, s.originalLon]) {
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        secretSubstrings.push(v.toFixed(3), v.toFixed(4), v.toFixed(5));
+      }
+    }
+
+    const checkNoLeaks = (text: string, label: string) => {
+      for (let i = 0; i < secretSubstrings.length; i++) {
+        expect(text.includes(secretSubstrings[i]!), `leak in ${label} (#${i})`).toBe(false);
+      }
+      expect(/(?:^|[\s(,\[":])-7[678]\.\d{3,}/.test(text), `lon regex leak in ${label}`).toBe(
+        false,
+      );
+    };
+
+    const summaryText = readFileSync(join(reportsDir, 'sanity-summary.json'), 'utf8');
+    const reportMdText = readFileSync(join(reportsDir, 'sanity-report.md'), 'utf8');
+    checkNoLeaks(summaryText, 'sanity-summary.json');
+    checkNoLeaks(reportMdText, 'sanity-report.md');
+
+    expect(reportMdText).toContain('2026-03-20');
+    expect(reportMdText).toContain('2026-06-21');
+    expect(reportMdText).toContain('2026-09-22');
+    expect(reportMdText).toContain('Local 5 m tilt (building-excluded):');
+    expect(reportMdText).toContain('Raw unfiltered:');
+
+    type BenchmarkRow = {
+      label: string;
+      leaf: 'on' | 'off';
+      row: {
+        date: string;
+        predictedArrive: string | null;
+        predictedLeave: string | null;
+        filteredArrive: string | null;
+        filteredLeave: string | null;
+        filteredHours: number;
+      };
+    };
+
+    const summaryRows = JSON.parse(summaryText) as Array<{
+      spotId: string;
+      localTilt?: { slopeDeg: number; excludedBuildingCells?: number };
+      localTiltRaw?: { slopeDeg: number };
+      seasonalBenchmarks?: BenchmarkRow[];
+    }>;
+    expect(summaryRows).toHaveLength(spotsList.length);
+
+    const hhmmToMin = (t: string | null): number | null => {
+      if (!t) return null;
+      const [h, m] = t.split(':').map(Number);
+      return h! * 60 + m!;
+    };
+
+    const benchmarkLogs: string[] = [];
+
+    for (const sumRow of summaryRows) {
+      expect(sumRow.localTilt).toBeDefined();
+      expect(typeof sumRow.localTilt!.excludedBuildingCells).toBe('number');
+      expect(sumRow.localTiltRaw).toBeDefined();
+      expect(sumRow.seasonalBenchmarks).toBeDefined();
+      expect(sumRow.seasonalBenchmarks!.map((b) => b.row.date).sort()).toEqual([
+        '2026-03-20',
+        '2026-06-21',
+        '2026-09-22',
+      ]);
+
+      const maskText = readFileSync(join(reportsDir, `${sumRow.spotId}.mask.json`), 'utf8');
+      checkNoLeaks(maskText, `${sumRow.spotId}.mask.json`);
+      const maskJson = JSON.parse(maskText) as {
+        spotId: string;
+        tz: string;
+        hEyeM: number;
+        spotGroundElevM: number;
+        localTilt?: { slopeDeg: number; excludedBuildingCells?: number };
+        localTiltRaw?: { slopeDeg: number };
+        leafOnMask: HorizonMask;
+        leafOffMask: HorizonMask;
+        seasonalBenchmarks?: BenchmarkRow[];
+      };
+
+      expect(maskJson.localTilt).toBeDefined();
+      expect(typeof maskJson.localTilt!.excludedBuildingCells).toBe('number');
+      expect(maskJson.localTiltRaw).toBeDefined();
+      expect(maskJson.seasonalBenchmarks).toHaveLength(3);
+
+      const spotMeta = spotsById.get(sumRow.spotId)!;
+      const spotObj: Spot = {
+        id: sumRow.spotId,
+        lat: spotMeta.lat,
+        lon: spotMeta.lon,
+        elevM: maskJson.spotGroundElevM,
+        tz: maskJson.tz,
+        heightAboveGroundM: maskJson.hEyeM,
+      };
+
+      for (const bench of maskJson.seasonalBenchmarks!) {
+        const rawMask = bench.row.date === '2026-03-20' ? maskJson.leafOffMask : maskJson.leafOnMask;
+        expect(bench.leaf).toBe(bench.row.date === '2026-03-20' ? 'off' : 'on');
+        const midVals = rawMask.lo.map((lo, idx) => 0.5 * (lo + rawMask.hi[idx]!));
+        const midMask: HorizonMask = {
+          ...rawMask,
+          lo: midVals,
+          hi: midVals.slice(),
+        };
+
+        const evalRes = evaluateDay(bench.row.date, spotObj, midMask);
+        const expArrive = evalRes.intervals.length > 0 ? evalRes.intervals[0]!.start : null;
+        const expLeave =
+          evalRes.intervals.length > 0 ? evalRes.intervals[evalRes.intervals.length - 1]!.end : null;
+        expect(bench.row.predictedArrive).toBe(expArrive);
+        expect(bench.row.predictedLeave).toBe(expLeave);
+
+        if (bench.row.date === '2026-03-20') {
+          expect(bench.row.filteredArrive).not.toBeNull();
+          expect(bench.row.filteredLeave).not.toBeNull();
+          expect(bench.row.filteredHours).toBeGreaterThan(0);
+
+          // Independent 1-minute NOAA verification for Mar 20 filtered arrive/leave
+          const centerMs = Date.parse('2026-03-20T00:00:00Z');
+          let filtCount = 0;
+          let firstMin: number | null = null;
+          let lastEndMin: number | null = null;
+          for (let tMs = centerMs - 12 * 3600_000; tMs < centerMs + 36 * 3600_000; tMs += 60_000) {
+            const local = getLocalParts(tMs, spotObj.tz);
+            if (local.date !== '2026-03-20') continue;
+            const pos = noaaSunPosition(new Date(tMs).toISOString(), spotObj.lat, spotObj.lon, spotObj.elevM ?? 0);
+            if (pos.elDegApparent <= 0) continue;
+            const bin = ((Math.round(pos.azDeg) % 360) + 360) % 360;
+            const mEl = midMask.lo[bin]!;
+            const tEl = Math.max(0, midMask.terrainElDeg?.[bin] ?? 0);
+            const isClear = pos.elDegApparent > mEl;
+            const isFilt =
+              midMask.occluder?.[bin] === 'vegetation' &&
+              pos.elDegApparent > tEl &&
+              pos.elDegApparent <= mEl;
+            if (isFilt) filtCount++;
+            if (isFilt || isClear) {
+              if (firstMin === null) firstMin = local.minuteOfDay;
+              lastEndMin = local.minuteOfDay + 1;
+            }
+          }
+          expect(Math.abs(hhmmToMin(bench.row.filteredArrive)! - firstMin!)).toBeLessThanOrEqual(1);
+          expect(Math.abs(hhmmToMin(bench.row.filteredLeave)! - lastEndMin!)).toBeLessThanOrEqual(1);
+          expect(Math.abs(bench.row.filteredHours - filtCount / 60)).toBeLessThanOrEqual(0.04);
+          benchmarkLogs.push(
+            `${sumRow.spotId}:mar20Filt=${bench.row.filteredArrive}–${bench.row.filteredLeave}(${bench.row.filteredHours}h)`,
+          );
+        } else {
+          expect(bench.row.filteredArrive).toBeNull();
+          expect(bench.row.filteredLeave).toBeNull();
+          expect(bench.row.filteredHours).toBe(0);
+          benchmarkLogs.push(
+            `${sumRow.spotId}:${bench.row.date.slice(5)}=${bench.row.predictedArrive ?? 'none'}–${bench.row.predictedLeave ?? 'none'}`,
+          );
+        }
+      }
+    }
+
+    console.info(
+      `[verify 3B.13 liveBenchmarks] spots=${summaryRows.length} Leaks=0 ${benchmarkLogs.join(' ')}`,
     );
   });
 });

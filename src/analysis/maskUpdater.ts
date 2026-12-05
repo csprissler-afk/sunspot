@@ -16,12 +16,15 @@ import type {
   MaskProvenance,
   SeasonalAdviceCluster,
   SeasonalPhotoAdvice,
+  StructureAlignmentCheck,
   UnnarrowedBinInfo,
 } from './types';
 
 export const DEFAULT_MIN_OBSERVATION_CONFIDENCE = 0.5;
 export const DEFAULT_MAX_BIN_WIDTH_DEG = 5;
 export const MAX_AZ_CLUSTER_HOLE_DEG = 6;
+export const DEFAULT_SKY_SCAN_HALF_WIDTH_DEG = 2.0;
+export const DEFAULT_STRUCTURE_DISCREPANCY_DEG = 5.0;
 
 const MONTH_NAMES = [
   'January',
@@ -255,12 +258,33 @@ function createPhotoWorkspace(spotId: string, leaf: 'on' | 'off'): PhotoWorkspac
   };
 }
 
+type SkyScanWorkspace = {
+  hasScan: boolean[];
+  lo: number[];
+  hi: number[];
+  el: number[];
+  occluder: OccluderKind[];
+  confidence: number[];
+};
+
+function createSkyScanWorkspace(): SkyScanWorkspace {
+  return {
+    hasScan: new Array<boolean>(HORIZON_MASK_BINS).fill(false),
+    lo: new Array<number>(HORIZON_MASK_BINS).fill(0),
+    hi: new Array<number>(HORIZON_MASK_BINS).fill(90),
+    el: new Array<number>(HORIZON_MASK_BINS).fill(0),
+    occluder: new Array<OccluderKind>(HORIZON_MASK_BINS).fill('unknown'),
+    confidence: new Array<number>(HORIZON_MASK_BINS).fill(-1),
+  };
+}
+
 function countBinSources(sources: readonly BinSource[]): LeafMaskProvenanceCounts {
   let noneBins = 0;
   let lidarOnlyBins = 0;
   let photoOnlyBins = 0;
   let photoAndLidarBins = 0;
   let photoOverrideBins = 0;
+  let skyScanBins = 0;
 
   for (const s of sources) {
     switch (s) {
@@ -279,6 +303,9 @@ function countBinSources(sources: readonly BinSource[]): LeafMaskProvenanceCount
       case 'photo-override':
         photoOverrideBins++;
         break;
+      case 'skyscan':
+        skyScanBins++;
+        break;
     }
   }
 
@@ -288,6 +315,7 @@ function countBinSources(sources: readonly BinSource[]): LeafMaskProvenanceCount
     photoOnlyBins,
     photoAndLidarBins,
     photoOverrideBins,
+    skyScanBins,
   };
 }
 
@@ -296,17 +324,64 @@ function fuseLeafWorkspace(
   leaf: 'on' | 'off',
   lidar: LeafLidarWorkspace,
   photo: PhotoWorkspace,
+  skyScan: SkyScanWorkspace,
   conflicts: MaskConflict[],
 ): { mask: HorizonMask; binSources: BinSource[] } {
   const lo = new Array<number>(HORIZON_MASK_BINS);
   const hi = new Array<number>(HORIZON_MASK_BINS);
   const binSources = new Array<BinSource>(HORIZON_MASK_BINS);
-  const occluder = lidar.occluder ? [...lidar.occluder] : undefined;
-  const terrainElDeg = lidar.terrainElDeg ? [...lidar.terrainElDeg] : undefined;
+  const hasAnySkyScan = skyScan.hasScan.some(Boolean);
+  const occluder =
+    lidar.occluder || hasAnySkyScan
+      ? (lidar.occluder ? [...lidar.occluder] : new Array<OccluderKind>(HORIZON_MASK_BINS).fill('unknown'))
+      : undefined;
+  const hasSkyTerrain = skyScan.hasScan.some(
+    (has, idx) => has && skyScan.occluder[idx] === 'terrain',
+  );
+  const terrainElDeg =
+    lidar.terrainElDeg || hasSkyTerrain
+      ? (lidar.terrainElDeg ? [...lidar.terrainElDeg] : new Array<number>(HORIZON_MASK_BINS).fill(0))
+      : undefined;
 
   for (let b = 0; b < HORIZON_MASK_BINS; b++) {
     const hasL = lidar.hasLidar[b]!;
     const hasP = photo.hasPhoto[b]!;
+    const hasS = skyScan.hasScan[b]!;
+
+    // Tier C skyScan unconditionally overrides lidar [lo, hi] and occluder (even when intervals overlap).
+    if (hasS) {
+      const skyLo = skyScan.lo[b]!;
+      const skyHi = skyScan.hi[b]!;
+      const skyEl = skyScan.el[b]!;
+      const skyOcc = skyScan.occluder[b]!;
+
+      if (hasP) {
+        const interLo = Math.max(skyLo, photo.mask.lo[b]!);
+        const interHi = Math.min(skyHi, photo.mask.hi[b]!);
+        if (interLo <= interHi) {
+          lo[b] = interLo;
+          hi[b] = interHi;
+        } else {
+          lo[b] = skyLo;
+          hi[b] = skyHi;
+        }
+      } else {
+        lo[b] = skyLo;
+        hi[b] = skyHi;
+      }
+
+      if (occluder) {
+        occluder[b] = skyOcc;
+      }
+      if (terrainElDeg) {
+        terrainElDeg[b] =
+          skyOcc === 'terrain'
+            ? clampMaskEl(skyEl)
+            : Math.min(terrainElDeg[b]!, hi[b]!);
+      }
+      binSources[b] = 'skyscan';
+      continue;
+    }
 
     if (!hasL && !hasP) {
       lo[b] = 0;
@@ -379,6 +454,8 @@ function fuseLeafWorkspace(
 
 function sourcePrecedence(src: BinSource): number {
   switch (src) {
+    case 'skyscan':
+      return 5;
     case 'photo-override':
       return 4;
     case 'photo+lidar':
@@ -392,16 +469,94 @@ function sourcePrecedence(src: BinSource): number {
   }
 }
 
+function medianOf(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return 0.5 * (sorted[mid - 1]! + sorted[mid]!);
+}
+
+function computeStructureAlignmentCheck(
+  lidarOn: LeafLidarWorkspace,
+  lidarOff: LeafLidarWorkspace,
+  skyScanOn: SkyScanWorkspace,
+  skyScanOff: SkyScanWorkspace,
+): StructureAlignmentCheck {
+  const absDiffs: number[] = [];
+  const signedDiffs: number[] = [];
+
+  for (let b = 0; b < HORIZON_MASK_BINS; b++) {
+    const hasScan = skyScanOn.hasScan[b] || skyScanOff.hasScan[b];
+    if (!hasScan) continue;
+
+    let lidarEl: number | null = null;
+    if (lidarOn.hasLidar[b] && lidarOn.occluder?.[b] === 'structure') {
+      lidarEl = 0.5 * (lidarOn.lo[b]! + lidarOn.hi[b]!);
+    } else if (lidarOff.hasLidar[b] && lidarOff.occluder?.[b] === 'structure') {
+      lidarEl = 0.5 * (lidarOff.lo[b]! + lidarOff.hi[b]!);
+    }
+    if (lidarEl === null) continue;
+
+    const skyEl = skyScanOn.hasScan[b] ? skyScanOn.el[b]! : skyScanOff.el[b]!;
+    const signed = skyEl - lidarEl;
+    signedDiffs.push(signed);
+    absDiffs.push(Math.abs(signed));
+  }
+
+  if (absDiffs.length === 0) {
+    return {
+      comparedBins: 0,
+      medianAbsDiffDeg: 0,
+      maxAbsDiffDeg: 0,
+      medianSignedDiffDeg: 0,
+      discrepancyThresholdDeg: DEFAULT_STRUCTURE_DISCREPANCY_DEG,
+      needsAlignmentCheck: false,
+    };
+  }
+
+  const medianAbsDiffDeg = Number(medianOf(absDiffs).toFixed(2));
+  const maxAbsDiffDeg = Number(Math.max(...absDiffs).toFixed(2));
+  const medianSignedDiffDeg = Number(medianOf(signedDiffs).toFixed(2));
+  const needsAlignmentCheck =
+    medianAbsDiffDeg > DEFAULT_STRUCTURE_DISCREPANCY_DEG ||
+    maxAbsDiffDeg > DEFAULT_STRUCTURE_DISCREPANCY_DEG;
+
+  return {
+    comparedBins: absDiffs.length,
+    medianAbsDiffDeg,
+    maxAbsDiffDeg,
+    medianSignedDiffDeg,
+    discrepancyThresholdDeg: DEFAULT_STRUCTURE_DISCREPANCY_DEG,
+    needsAlignmentCheck,
+  };
+}
+
 function buildProvenanceSummary(
   lidarOnlyBins: number,
   photoOnlyBins: number,
   photoAndLidarBins: number,
   photoOverrideBins: number,
+  skyScanBins: number,
   datasetLabel?: string,
 ): string {
   const totalLidarBins = lidarOnlyBins + photoAndLidarBins + photoOverrideBins;
   const totalPhotoBins = photoOnlyBins + photoAndLidarBins + photoOverrideBins;
   const label = datasetLabel ?? 'lidar elevation data';
+
+  if (skyScanBins > 0 && lidarOnlyBins > 0) {
+    const parts = [`${skyScanBins}/360 from your skyline scan`, `${lidarOnlyBins}/360 from ${label}`];
+    if (totalPhotoBins > 0) {
+      parts.push(`${totalPhotoBins} informed by photos`);
+    }
+    return `Combined skyline scan and survey data (${parts.join(', ')}).`;
+  }
+
+  if (skyScanBins > 0) {
+    return totalPhotoBins > 0
+      ? `Based on your skyline scan (${skyScanBins}/360 directions) and photos (${totalPhotoBins} directions).`
+      : `Based on your skyline scan (${skyScanBins}/360 directions measured).`;
+  }
 
   if (totalLidarBins > 0 && totalPhotoBins > 0) {
     const parts = [
@@ -425,15 +580,18 @@ function buildProvenanceSummary(
     return `Based on your photos (${totalPhotoBins}/360 sun directions measured).`;
   }
 
-  return 'No lidar prior or accepted photos yet.';
+  return 'No lidar prior, skyline scan, or accepted photos yet.';
 }
 
 /**
  * Merges `Observation[]` (and optional `options.lidarPrior`) into separate `leaf: 'on'` and `leaf: 'off'`
- * horizon masks using per-bin interval intersection (`[max(lidarLo, photoLo), min(lidarHi, photoHi)]`).
- * - `geodata` observations with `leaf: 'unknown'` ALWAYS seed both masks regardless of `unknownLeafPolicy`.
- * - Low-confidence (`< 0.5`, e.g. dappled light) and nighttime (`sunElDeg <= 0`) photos stay excluded and never alter lidar bins.
- * - When a photo contradicts lidar (`interLo > interHi`), the photo wins (`photo-override`), clearing stale `'vegetation'` to `'unknown'` and clamping `terrainElDeg <= photoHi`.
+ * horizon masks:
+ * - `geodata` / `lidarPrior` act as a low-confidence starting estimate.
+ * - `skyScan` observations unconditionally override lidar `[lo, hi]` and `occluder` across BOTH seasons (`leafOn` and `leafOff`)
+ *   for all occluders (`'terrain'`, `'structure'`, `'bare_all_year'`, `'vegetation'`, `'unknown'`), clearing stale 2022 lidar.
+ * - Photo `lit`/`shaded` observations use per-bin interval intersection (`[max(lidarLo, photoLo), min(lidarHi, photoHi)]`),
+ *   overriding lidar when disjoint (`photo-override`).
+ * - Structure alignment check compares `skyScan` vs lidar strictly on `'structure'` bins (`> 5°` threshold).
  */
 export function applyObservationsToMask(
   spotId: string,
@@ -453,6 +611,8 @@ export function applyObservationsToMask(
   const lidarOff = createLidarWorkspace(priorOffSeed);
   const photoOn = createPhotoWorkspace(spotId, 'on');
   const photoOff = createPhotoWorkspace(spotId, 'off');
+  const skyScanOn = createSkyScanWorkspace();
+  const skyScanOff = createSkyScanWorkspace();
   const conflicts: MaskConflict[] = [];
 
   let appliedCount = 0;
@@ -528,7 +688,7 @@ export function applyObservationsToMask(
     appliedCount++;
   }
 
-  // Stage 2: Accumulate accepted photos / edgeSample / skyScan
+  // Stage 2: Accumulate accepted skyScan (unconditional both-season lidar override) & photos / edgeSample
   for (const obs of observations) {
     if (obs.kind === 'geodata') continue;
 
@@ -545,6 +705,38 @@ export function applyObservationsToMask(
       continue;
     }
 
+    const bins = expandAzBins(obs.sunAzDeg, obs.azRangeDeg, azSpreadDeg);
+
+    if (obs.kind === 'skyScan') {
+      if (obs.maskElDeg === undefined || !Number.isFinite(obs.maskElDeg)) {
+        continue;
+      }
+      const halfWidth =
+        obs.maskElHalfWidthDeg !== undefined && Number.isFinite(obs.maskElHalfWidthDeg)
+          ? Math.max(0, obs.maskElHalfWidthDeg)
+          : DEFAULT_SKY_SCAN_HALF_WIDTH_DEG;
+      const skyEl = clampEl(obs.maskElDeg);
+      const loCand = clampEl(skyEl - halfWidth);
+      const hiCand = clampEl(skyEl + halfWidth);
+      const occ: OccluderKind = obs.occluder ?? 'unknown';
+
+      // Seed both leafOn and leafOff workspaces across all occluders so stale 2022 lidar is overridden year-round.
+      for (const target of [skyScanOn, skyScanOff]) {
+        for (const bin of bins) {
+          if (!target.hasScan[bin] || obs.confidence >= target.confidence[bin]!) {
+            target.lo[bin] = loCand;
+            target.hi[bin] = hiCand;
+            target.el[bin] = skyEl;
+            target.occluder[bin] = occ;
+            target.confidence[bin] = obs.confidence;
+            target.hasScan[bin] = true;
+          }
+        }
+      }
+      appliedCount++;
+      continue;
+    }
+
     const targets: PhotoWorkspace[] = [];
     if (obs.leaf === 'on') {
       targets.push(photoOn);
@@ -558,8 +750,6 @@ export function applyObservationsToMask(
       ignoredUnknownLeafCount++;
       continue;
     }
-
-    const bins = expandAzBins(obs.sunAzDeg, obs.azRangeDeg, azSpreadDeg);
 
     if (obs.kind === 'lit' || obs.kind === 'shaded') {
       for (const target of targets) {
@@ -583,7 +773,6 @@ export function applyObservationsToMask(
       const margin = Math.max(0.5, (1 - Math.min(1, obs.confidence)) * 10);
       const loCand = clampEl(obs.maskElDeg - margin);
       const hiCand = clampEl(obs.maskElDeg + margin);
-      const sampleKind = obs.kind === 'skyScan' ? 'skyScan' : 'edgeSample';
       for (const target of targets) {
         for (const bin of bins) {
           if (!target.hasPhoto[bin]) {
@@ -598,7 +787,7 @@ export function applyObservationsToMask(
               target.mask.hi[bin] = nextHi;
             }
           }
-          target.lastKind[bin] = sampleKind;
+          target.lastKind[bin] = 'edgeSample';
           target.lastEl[bin] = clampEl(obs.maskElDeg);
         }
       }
@@ -606,9 +795,9 @@ export function applyObservationsToMask(
     }
   }
 
-  // Stage 3: Per-bin fusion (Lidar × Photo intersection)
-  const fusedOn = fuseLeafWorkspace(spotId, 'on', lidarOn, photoOn, conflicts);
-  const fusedOff = fuseLeafWorkspace(spotId, 'off', lidarOff, photoOff, conflicts);
+  // Stage 3: Per-bin fusion (skyScan override > lidar x photo intersection)
+  const fusedOn = fuseLeafWorkspace(spotId, 'on', lidarOn, photoOn, skyScanOn, conflicts);
+  const fusedOff = fuseLeafWorkspace(spotId, 'off', lidarOff, photoOff, skyScanOff, conflicts);
 
   const onCounts = countBinSources(fusedOn.binSources);
   const offCounts = countBinSources(fusedOff.binSources);
@@ -631,15 +820,24 @@ export function applyObservationsToMask(
     photoOnlyBins: combinedCounts.photoOnlyBins,
     photoAndLidarBins: combinedCounts.photoAndLidarBins,
     photoOverrideBins: combinedCounts.photoOverrideBins,
+    skyScanBins: combinedCounts.skyScanBins,
     ...(datasetLabel ? { datasetLabel } : {}),
     summary: buildProvenanceSummary(
       combinedCounts.lidarOnlyBins,
       combinedCounts.photoOnlyBins,
       combinedCounts.photoAndLidarBins,
       combinedCounts.photoOverrideBins,
+      combinedCounts.skyScanBins,
       datasetLabel,
     ),
   };
+
+  const structureAlignmentCheck = computeStructureAlignmentCheck(
+    lidarOn,
+    lidarOff,
+    skyScanOn,
+    skyScanOff,
+  );
 
   return {
     leafOnMask: fusedOn.mask,
@@ -650,6 +848,7 @@ export function applyObservationsToMask(
     ignoredUnknownLeafCount,
     conflicts,
     provenance,
+    structureAlignmentCheck,
   };
 }
 
@@ -1554,6 +1753,7 @@ export function evaluateSeasonMaskCoverage(
     medianWidthDeg,
     worstWidthDeg,
     unnarrowedBins,
+    crossedBins: Array.from(crossedBins).sort((a, b) => a - b),
     suggestedWindowsPlain,
     seasonalAdvice,
   };

@@ -96,6 +96,39 @@ function formatOccluderSummary(counts: Record<OccluderKind, number>): string {
   return `vegetation ${counts.vegetation} | structure ${counts.structure} | terrain ${counts.terrain} | unknown ${counts.unknown}`;
 }
 
+function formatForecastRowValues(row: SpotSevenDayRow): {
+  arr: string;
+  lve: string;
+  filtArrive: string;
+  filtLeave: string;
+  filtWindow: string;
+  energyRange: string;
+  dliRange: string;
+  statusCell: string;
+} {
+  const arr =
+    row.predictedArrive && row.earliestArrive
+      ? `${row.predictedArrive} (from ${row.earliestArrive})`
+      : (row.predictedArrive ?? 'no clear-sun hours');
+  const lve =
+    row.predictedLeave && row.latestLeave
+      ? `${row.predictedLeave} (to ${row.latestLeave})`
+      : (row.predictedLeave ?? 'no clear-sun hours');
+  const filtArrive = row.filteredArrive ?? 'none';
+  const filtLeave = row.filteredLeave ?? 'none';
+  const filtWindow =
+    row.filteredArrive && row.filteredLeave
+      ? `${row.filteredArrive}–${row.filteredLeave}`
+      : 'none';
+  const energyRange = `${row.clearEnergyRangeKWhM2[0].toFixed(2)}–${row.clearEnergyRangeKWhM2[1].toFixed(2)}`;
+  const dliRange = `${row.clearDliRangeMol[0].toFixed(2)}–${row.clearDliRangeMol[1].toFixed(2)}`;
+  const statusCell =
+    row.statusLabel && row.filteredHours > 0
+      ? `${row.statusLabel}; ${row.filteredHours.toFixed(2)} h bare-branch filtered`
+      : (row.statusLabel ?? 'ok');
+  return { arr, lve, filtArrive, filtLeave, filtWindow, energyRange, dliRange, statusCell };
+}
+
 function renderForecastTableLines(
   heading: string,
   rows: readonly SpotSevenDayRow[],
@@ -106,26 +139,35 @@ function renderForecastTableLines(
     '|---|---|---|---|---|---:|---:|---:|---:|---|',
   ];
   for (const row of rows) {
-    const arr =
-      row.predictedArrive && row.earliestArrive
-        ? `${row.predictedArrive} (from ${row.earliestArrive})`
-        : (row.predictedArrive ?? 'no clear-sun hours');
-    const lve =
-      row.predictedLeave && row.latestLeave
-        ? `${row.predictedLeave} (to ${row.latestLeave})`
-        : (row.predictedLeave ?? 'no clear-sun hours');
-    const filtWindow =
-      row.filteredArrive && row.filteredLeave
-        ? `${row.filteredArrive}–${row.filteredLeave}`
-        : 'none';
-    const energyRange = `${row.clearEnergyRangeKWhM2[0].toFixed(2)}–${row.clearEnergyRangeKWhM2[1].toFixed(2)}`;
-    const dliRange = `${row.clearDliRangeMol[0].toFixed(2)}–${row.clearDliRangeMol[1].toFixed(2)}`;
-    const statusCell =
-      row.statusLabel && row.filteredHours > 0
-        ? `${row.statusLabel}; ${row.filteredHours.toFixed(2)} h bare-branch filtered`
-        : (row.statusLabel ?? 'ok');
+    const f = formatForecastRowValues(row);
     lines.push(
-      `| ${row.date} | ${row.sunriseToSunset} | ${arr} | ${lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${filtWindow} | ${row.filteredHours.toFixed(2)} h | ${energyRange} | ${dliRange} | ${statusCell} |`,
+      `| ${row.date} | ${row.sunriseToSunset} | ${f.arr} | ${f.lve} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${f.filtWindow} | ${row.filteredHours.toFixed(2)} h | ${f.energyRange} | ${f.dliRange} | ${f.statusCell} |`,
+    );
+  }
+  lines.push('');
+  return lines;
+}
+
+export type SeasonalBenchmarkEntry = {
+  label: string;
+  leaf: 'on' | 'off';
+  row: SpotSevenDayRow;
+};
+
+function renderSeasonalBenchmarksTableLines(
+  tz: string,
+  entries: readonly SeasonalBenchmarkEntry[],
+): string[] {
+  const lines: string[] = [
+    `### Seasonal Benchmarks (Mar 20, Jun 21, Sep 22, ${tz})`,
+    '| Season (Leaf) | Date | Sunrise–Sunset | Clear Sun Arrives (band) | Clear Sun Leaves (band) | Filtered Arrives | Filtered Leaves | Direct Sun [min, max] h | Filtered h | Clear Energy [Evg, Dec] kWh/m² | Clear DLI [Evg, Dec] mol/m²/d | Status |',
+    '|---|---|---|---|---|---|---|---:|---:|---:|---:|---|',
+  ];
+  for (const entry of entries) {
+    const { row } = entry;
+    const f = formatForecastRowValues(row);
+    lines.push(
+      `| ${entry.label} (leaf-${entry.leaf}) | ${row.date} | ${row.sunriseToSunset} | ${f.arr} | ${f.lve} | ${f.filtArrive} | ${f.filtLeave} | ${row.directSunH[0].toFixed(2)}–${row.directSunH[1].toFixed(2)} h | ${row.filteredHours.toFixed(2)} h | ${f.energyRange} | ${f.dliRange} | ${f.statusCell} |`,
     );
   }
   lines.push('');
@@ -155,6 +197,7 @@ export type StoredSpotMaskReport = {
   spotGroundSampleCount: number;
   hEyeM: number;
   localTilt: LocalTerrainTilt;
+  localTiltRaw: LocalTerrainTilt;
   corridorSnap: Omit<LowCanopySnapResult, 'snappedLat' | 'snappedLon'>;
   leafOnMask: SurfaceAnalysisResult['leafOnMask'];
   leafOffMask: SurfaceAnalysisResult['leafOffMask'];
@@ -174,6 +217,7 @@ export type StoredSpotMaskReport = {
   bins: SurfaceAnalysisResult['bins'];
   sevenDayForecast: SpotSevenDayRow[];
   summerSolsticeForecast: SpotSevenDayRow[];
+  seasonalBenchmarks: SeasonalBenchmarkEntry[];
   generatedAtUtc: string;
 };
 
@@ -273,6 +317,27 @@ async function main(): Promise<void> {
       engine.evaluateDay,
       engine.sunPosition,
     );
+    const mar20Row = geodata.computeSevenDayForecast(
+      spotWithElev,
+      analysis.leafOffMask,
+      `${year}-03-20`,
+      1,
+      engine.evaluateDay,
+      engine.sunPosition,
+    )[0]!;
+    const sep22Row = geodata.computeSevenDayForecast(
+      spotWithElev,
+      analysis.leafOnMask,
+      `${year}-09-22`,
+      1,
+      engine.evaluateDay,
+      engine.sunPosition,
+    )[0]!;
+    const seasonalBenchmarks: SeasonalBenchmarkEntry[] = [
+      { label: 'Spring Equinox (Mar 20)', leaf: 'off', row: mar20Row },
+      { label: 'Summer Solstice (Jun 21)', leaf: 'on', row: summerSolsticeForecast[0]! },
+      { label: 'Autumn Equinox (Sep 22)', leaf: 'on', row: sep22Row },
+    ];
 
     const sunPaths = geodata.buildSunPathSeries(
       spotWithElev,
@@ -311,6 +376,7 @@ async function main(): Promise<void> {
       count: analysis.assumptions.buildingFootprintCount,
       bufferM: analysis.assumptions.buildingBufferM,
     };
+    const localTiltRaw = analysis.localTiltRaw ?? analysis.localTilt;
     const stored: StoredSpotMaskReport = {
       spotId: spot.id,
       spotLabel: spot.label,
@@ -319,6 +385,7 @@ async function main(): Promise<void> {
       spotGroundSampleCount: analysis.spotGroundSampleCount,
       hEyeM: analysis.hEyeM,
       localTilt: analysis.localTilt,
+      localTiltRaw,
       corridorSnap,
       leafOnMask: analysis.leafOnMask,
       leafOffMask: analysis.leafOffMask,
@@ -334,6 +401,7 @@ async function main(): Promise<void> {
       bins: analysis.bins,
       sevenDayForecast: forecast,
       summerSolsticeForecast,
+      seasonalBenchmarks,
       generatedAtUtc: new Date().toISOString(),
     };
     fs.writeFileSync(
@@ -355,9 +423,11 @@ async function main(): Promise<void> {
         ? `already inside low corridor (${corridorSnap.canopyBeforeM.toFixed(2)} m)`
         : `${corridorSnap.shiftM.toFixed(2)} m ${corridorSnap.directionCompass} (${corridorSnap.directionDeg.toFixed(0)}°, ΔE=${corridorSnap.snappedEastM.toFixed(1)} m, ΔN=${corridorSnap.snappedNorthM.toFixed(1)} m → ${corridorSnap.canopyAfterM.toFixed(2)} m)`;
 
+    const excludedCells = analysis.localTilt.excludedBuildingCells ?? 0;
     mdLines.push(
       `## ${spot.label} (\`${spot.id}\`)`,
-      `- **Ground elev (3×3 DTM mean, ${analysis.spotGroundSampleCount} cells):** ${analysis.spotGroundElevM.toFixed(2)} m | **Eye height:** ${analysis.hEyeM.toFixed(2)} m | **Local 5 m tilt:** ${analysis.localTilt.slopeDeg.toFixed(1)}° slope facing ${analysis.localTilt.aspectDeg.toFixed(0)}° (${analysis.localTilt.sampleCount} cells)`,
+      `- **Ground elev (3×3 DTM mean, ${analysis.spotGroundSampleCount} cells):** ${analysis.spotGroundElevM.toFixed(2)} m | **Eye height:** ${analysis.hEyeM.toFixed(2)} m`,
+      `- **Local 5 m tilt (building-excluded):** ${analysis.localTilt.slopeDeg.toFixed(1)}° slope facing ${analysis.localTilt.aspectDeg.toFixed(0)}° (${analysis.localTilt.sampleCount} cells; excluded ${excludedCells} bldg cells) | **Raw unfiltered:** ${localTiltRaw.slopeDeg.toFixed(1)}° facing ${localTiltRaw.aspectDeg.toFixed(0)}° (${localTiltRaw.sampleCount} cells)`,
       `- **Spot canopy & corridor:** ${corridorSnap.canopyBeforeM.toFixed(2)} m at spot | **<1.5 m cells within 5 m:** ${corridorSnap.lowCellsWithin5m} | **Nearest low corridor:** ${corridorDesc}`,
       `- **100 m Canopy (DSM − DTM):** median ${analysis.canopySummary.medianM.toFixed(1)} m, P90 ${analysis.canopySummary.p90M.toFixed(1)} m, max ${analysis.canopySummary.maxM.toFixed(1)} m, woody (≥1.5 m) ${analysis.canopySummary.woodyFractionPct.toFixed(0)}%`,
       `- **Horizon peaks:** Combined ${combinedPeak.toFixed(1)}° | Terrain-only (DTM 3 m–2 km) ${terrainPeak.toFixed(1)}° | Zone 2 (2 m mosaic DSM) dominant bins: ${farDsmDominantBins}/360`,
@@ -371,10 +441,7 @@ async function main(): Promise<void> {
         `Forecast (${days} day${days === 1 ? '' : 's'} from ${startDate}, ${spot.tz}, leaf-off prior)`,
         forecast,
       ),
-      ...renderForecastTableLines(
-        `Summer Solstice Baseline (${solsticeDate}, ${spot.tz}, leaf-on prior)`,
-        summerSolsticeForecast,
-      ),
+      ...renderSeasonalBenchmarksTableLines(spot.tz, seasonalBenchmarks),
     );
   }
 
@@ -389,6 +456,7 @@ async function main(): Promise<void> {
         spotGroundElevM: s.spotGroundElevM,
         hEyeM: s.hEyeM,
         localTilt: s.localTilt,
+        localTiltRaw: s.localTiltRaw,
         corridorSnap: s.corridorSnap,
         buildingFootprints: s.buildingFootprints,
         occluderCounts: s.occluderCounts,
@@ -396,6 +464,7 @@ async function main(): Promise<void> {
         canopySummary: s.canopySummary,
         sevenDayForecast: s.sevenDayForecast,
         summerSolsticeForecast: s.summerSolsticeForecast,
+        seasonalBenchmarks: s.seasonalBenchmarks,
       })),
       null,
       2,

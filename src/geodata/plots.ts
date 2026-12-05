@@ -5,6 +5,7 @@ import type { EngineSunLocator } from './groundTruth.ts';
 import { findNearestLowCanopySpot, sampleSurfaceAtEnuOffset } from './raymarch.ts';
 import type {
   AzimuthHorizonBin,
+  BareAllYearZone,
   BuildingFootprint,
   CanopyHeightSummary,
   CanopyMapOptions,
@@ -279,6 +280,60 @@ export function renderHorizonMaskSvg(
     );
   }
 
+  // Highlight `'bare_all_year'` (standing dead trees) spans distinctly above terrain floor
+  const bareSegments: AzimuthHorizonBin[][] = [];
+  let curSeg: AzimuthHorizonBin[] = [];
+  for (const b of sorted) {
+    if (b.occluder === 'bare_all_year') {
+      if (curSeg.length > 0 && b.azDeg !== curSeg[curSeg.length - 1]!.azDeg + 1) {
+        bareSegments.push(curSeg);
+        curSeg = [];
+      }
+      curSeg.push(b);
+    } else if (curSeg.length > 0) {
+      bareSegments.push(curSeg);
+      curSeg = [];
+    }
+  }
+  if (curSeg.length > 0) bareSegments.push(curSeg);
+
+  for (const seg of bareSegments) {
+    const first = seg[0]!;
+    const last = seg[seg.length - 1]!;
+    if (seg.length === 1) {
+      const x = xForAz(first.azDeg);
+      lines.push(
+        `<line x1="${x.toFixed(1)}" y1="${yForEl(first.terrainElDeg).toFixed(1)}" x2="${x.toFixed(1)}" y2="${yForEl(first.combinedElDeg).toFixed(1)}" stroke="#E69F00" stroke-width="3.5" stroke-dasharray="3 2" />`,
+      );
+      continue;
+    }
+    const topPts = seg.map(
+      (b) => `${xForAz(b.azDeg).toFixed(1)},${yForEl(b.combinedElDeg).toFixed(1)}`,
+    );
+    const botPts = [...seg]
+      .reverse()
+      .map((b) => `${xForAz(b.azDeg).toFixed(1)},${yForEl(b.terrainElDeg).toFixed(1)}`);
+    lines.push(
+      `<polygon points="${[...topPts, ...botPts].join(' ')}" fill="#E69F00" fill-opacity="0.24" stroke="none" />`,
+    );
+    const segPath = seg
+      .map(
+        (b, idx) =>
+          `${idx === 0 ? 'M' : 'L'}${xForAz(b.azDeg).toFixed(1)},${yForEl(b.combinedElDeg).toFixed(1)}`,
+      )
+      .join(' ');
+    lines.push(
+      `<path d="${segPath}" fill="none" stroke="#000000" stroke-width="4" stroke-dasharray="4 3" />`,
+      `<path d="${segPath}" fill="none" stroke="#E69F00" stroke-width="2.6" stroke-dasharray="4 3" />`,
+    );
+    const mid = seg[Math.floor(seg.length / 2)]!;
+    const lx = Math.max(padL + 42, Math.min(padL + plotW - 42, xForAz(mid.azDeg)));
+    const ly = Math.max(padT + 14, yForEl(Math.max(first.combinedElDeg, last.combinedElDeg, mid.combinedElDeg)) - 6);
+    lines.push(
+      `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" fill="#000000">bare all year</text>`,
+    );
+  }
+
   // Legend row
   const legY = height - 40;
   lines.push(
@@ -287,6 +342,12 @@ export function renderHorizonMaskSvg(
     `<rect x="${padL + 335}" y="${legY - 7}" width="18" height="14" fill="url(#uncertHatch)" stroke="#000000" stroke-width="1" />`,
     `<text x="${padL + 358}" y="${legY + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#000000">±2 m spot + 1 m pixel band</text>`,
   );
+  if (bareSegments.length > 0) {
+    lines.push(
+      `<line x1="${padL + 538}" y1="${legY}" x2="${padL + 566}" y2="${legY}" stroke="#E69F00" stroke-width="3.2" stroke-dasharray="4 3" />`,
+      `<text x="${padL + 572}" y="${legY + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#000000">Bare all year (dead trees)</text>`,
+    );
+  }
 
   const legY2 = height - 18;
   if (showTerrainOnly) {
@@ -343,6 +404,14 @@ export type CanopyPatchFootprint = {
   centroidNorthM: number;
 };
 
+export type CanopyPatchBareZone = {
+  id: string;
+  label: string;
+  ringEnu: Array<{ eastM: number; northM: number }>;
+  centroidEastM: number;
+  centroidNorthM: number;
+};
+
 export type CanopyPatchData = {
   spanM: number;
   halfSpanM: number;
@@ -351,6 +420,7 @@ export type CanopyPatchData = {
   cells: Array<{ eastM: number; northM: number; chmM: number | null }>;
   spots: CanopyPatchSpotInfo[];
   footprints: CanopyPatchFootprint[];
+  bareAllYearZonesEnu: CanopyPatchBareZone[];
 };
 
 function classifyCanopyBucket(chmM: number | null): CanopyMapBucket | null {
@@ -377,6 +447,7 @@ export function extractCanopyPatch(
     maxCanopyM?: number;
     buildingFootprints?: readonly BuildingFootprint[];
     buildingBufferM?: number;
+    bareAllYearZones?: readonly BareAllYearZone[];
   } = {},
 ): CanopyPatchData {
   if (spots.length === 0) {
@@ -490,6 +561,39 @@ export function extractCanopyPatch(
     });
   }
 
+  const bareAllYearZonesEnu: CanopyPatchBareZone[] = [];
+  for (const z of options.bareAllYearZones ?? []) {
+    if (!z.ring || z.ring.length < 3) continue;
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    let sumE = 0;
+    let sumN = 0;
+    const ringEnu = z.ring.map((pt) => {
+      const enu = latLonToEnu(pt.lat, pt.lon, centerLat, centerLon);
+      const eastM = Number(enu.eastM.toFixed(2));
+      const northM = Number(enu.northM.toFixed(2));
+      if (eastM < minE) minE = eastM;
+      if (eastM > maxE) maxE = eastM;
+      if (northM < minN) minN = northM;
+      if (northM > maxN) maxN = northM;
+      sumE += eastM;
+      sumN += northM;
+      return { eastM, northM };
+    });
+    if (maxE < -clipExtentM || minE > clipExtentM || maxN < -clipExtentM || minN > clipExtentM) {
+      continue;
+    }
+    bareAllYearZonesEnu.push({
+      id: z.id,
+      label: z.label?.trim() || `Dead trees ${bareAllYearZonesEnu.length + 1}`,
+      ringEnu,
+      centroidEastM: Number((sumE / ringEnu.length).toFixed(2)),
+      centroidNorthM: Number((sumN / ringEnu.length).toFixed(2)),
+    });
+  }
+
   return {
     spanM,
     halfSpanM,
@@ -497,6 +601,7 @@ export function extractCanopyPatch(
     cells,
     spots: spotInfos,
     footprints,
+    bareAllYearZonesEnu,
   };
 }
 
@@ -519,6 +624,7 @@ export function renderCanopyMapSvg(
     maxCanopyM: options.maxCanopyM ?? 1.5,
     buildingFootprints: options.buildingFootprints,
     buildingBufferM,
+    bareAllYearZones: options.bareAllYearZones,
   });
 
   const width = options.width ?? 820;
@@ -604,6 +710,27 @@ export function renderCanopyMapSvg(
       const ly = Math.max(padT + 14, Math.min(padT + mapSizePx - 10, toY(fp.centroidNorthM)));
       lines.push(
         `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" fill="#000000">${escapeXml(fp.label)}</text>`,
+      );
+    }
+    lines.push('</g>');
+  }
+
+  // Tagged standing dead-tree zones (bare all year, relative ENU metres, clipped inside map box)
+  if (patch.bareAllYearZonesEnu.length > 0) {
+    lines.push('<g clip-path="url(#canopyMapClip)">');
+    for (const z of patch.bareAllYearZonesEnu) {
+      if (z.ringEnu.length < 3) continue;
+      const ptsStr = z.ringEnu
+        .map((pt) => `${toX(pt.eastM).toFixed(1)},${toY(pt.northM).toFixed(1)}`)
+        .join(' ');
+      lines.push(
+        `<polygon points="${ptsStr}" fill="#E69F00" fill-opacity="0.18" stroke="#000000" stroke-width="3.2" stroke-dasharray="6 3" />`,
+        `<polygon points="${ptsStr}" fill="none" stroke="#E69F00" stroke-width="2.2" stroke-dasharray="6 3"><title>${escapeXml(z.label)} (bare all year)</title></polygon>`,
+      );
+      const lx = Math.max(padL + 28, Math.min(padL + mapSizePx - 28, toX(z.centroidEastM)));
+      const ly = Math.max(padT + 14, Math.min(padT + mapSizePx - 10, toY(z.centroidNorthM)));
+      lines.push(
+        `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" fill="#000000">${escapeXml(z.label)}</text>`,
       );
     }
     lines.push('</g>');
@@ -718,7 +845,17 @@ export function renderCanopyMapSvg(
       `<text x="${padL + 585}" y="${botY + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#000000">Building (+${buildingBufferM.toFixed(0)} m buf)</text>`,
     );
   }
+  if (patch.bareAllYearZonesEnu.length > 0) {
+    const botY2 = botY + 22;
+    lines.push(
+      `<rect x="${padL + 2}" y="${botY2 - 6}" width="16" height="12" fill="#E69F00" fill-opacity="0.18" stroke="#E69F00" stroke-width="2" stroke-dasharray="4 2" />`,
+      `<text x="${padL + 24}" y="${botY2 + 4}" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#000000">Dead trees (bare all year)</text>`,
+    );
+  }
 
   lines.push('</svg>');
   return lines.join('\n');
 }
+
+/** Alias for `renderCanopyMapSvg` (40×40 m overview canopy map with footprints and dead-tree zones). */
+export const renderCanopyOverviewSvg = renderCanopyMapSvg;

@@ -378,4 +378,48 @@ describe('Post-3B filtered bare-branch forecast & light-meter tau_beam calibrati
     expect(solstice.clearEnergyRangeKWhM2[0]).toBe(solstice.clearEnergyRangeKWhM2[1]);
     expect(solstice.clearDliRangeMol[0]).toBe(solstice.clearDliRangeMol[1]);
   });
+
+  it('transmits bare_all_year filtered light in BOTH Jun 21 (leaf=on) and Dec 9 (leaf=off) while leaf-on vegetation stays opaque', () => {
+    // 55° horizon over 5° bare earth: in June peak sun (~69.4°) clears 55° around midday, while morning/afternoon (5°..55°) pass through branches.
+    const deadOnMask: HorizonMask = {
+      spotId: PICTON_SPOT.id,
+      leaf: 'on',
+      binDeg: 1,
+      lo: new Array<number>(360).fill(55),
+      hi: new Array<number>(360).fill(55),
+      occluder: new Array<OccluderKind>(360).fill('bare_all_year'),
+      terrainElDeg: new Array<number>(360).fill(5),
+    };
+    const deadOffMask: HorizonMask = {
+      ...deadOnMask,
+      leaf: 'off',
+    };
+    const vegOnMask: HorizonMask = {
+      ...deadOnMask,
+      occluder: new Array<OccluderKind>(360).fill('vegetation'),
+    };
+
+    const junDead = computeSevenDayForecast(PICTON_SPOT, deadOnMask, '2026-06-21', 1)[0]!;
+    const junVeg = computeSevenDayForecast(PICTON_SPOT, vegOnMask, '2026-06-21', 1)[0]!;
+    const decDead = computeSevenDayForecast(PICTON_SPOT, deadOffMask, '2026-12-09', 1)[0]!;
+
+    // June (leaf='on'): dead trees activate bare-branch filtered hours & diverge [evg, dec] energy/DLI!
+    expect(junDead.filteredArrive).toMatch(/^\d{2}:\d{2}$/);
+    expect(junDead.filteredLeave).toMatch(/^\d{2}:\d{2}$/);
+    expect(junDead.filteredArrive! < junDead.predictedArrive!).toBe(true);
+    expect(junDead.filteredLeave! > junDead.predictedLeave!).toBe(true);
+    expect(junDead.filteredHours).toBeGreaterThan(5);
+    expect(junDead.clearEnergyRangeKWhM2[1]).toBeGreaterThan(junDead.clearEnergyRangeKWhM2[0]);
+    expect(junDead.clearDliRangeMol[1]).toBeGreaterThan(junDead.clearDliRangeMol[0]);
+
+    // Direct unobstructed hours stay identical to opaque live trees of same horizon height
+    expect(junDead.directSunH).toEqual(junVeg.directSunH);
+    expect(junVeg.filteredHours).toBe(0);
+    expect(junVeg.filteredArrive).toBeNull();
+    expect(junVeg.clearEnergyRangeKWhM2[0]).toBe(junVeg.clearEnergyRangeKWhM2[1]);
+
+    // December (leaf='off'): dead trees also transmit bare-branch light
+    expect(decDead.filteredHours).toBeGreaterThan(4);
+    expect(decDead.clearEnergyRangeKWhM2[1]).toBeGreaterThan(decDead.clearEnergyRangeKWhM2[0]);
+  });
 });

@@ -10,7 +10,8 @@ import {
   DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
   effectiveSvf,
   evaluateDay,
-  hasVegetationOccluder,
+  hasTransmittingOccluder,
+  isTransmittingOccluder,
   sunPosition,
   type ClearSkyIrradiance,
   type ClearSkySite,
@@ -604,7 +605,7 @@ function computeFilteredDayWindow(
   filteredLeave: string | null;
   filteredHours: number;
 } {
-  if (midMask.leaf !== 'off' || !midMask.occluder || !hasVegetationOccluder(midMask)) {
+  if (!midMask.occluder || !hasTransmittingOccluder(midMask)) {
     return { filteredArrive: null, filteredLeave: null, filteredHours: 0 };
   }
 
@@ -633,7 +634,7 @@ function computeFilteredDayWindow(
     const terrainEl = Math.max(0, terrainElArr?.[bin] ?? 0);
     const isClear = pos.elDegApparent > midEl;
     const isFiltered =
-      occluder[bin] === 'vegetation' &&
+      isTransmittingOccluder(occluder[bin], midMask.leaf) &&
       pos.elDegApparent > terrainEl &&
       pos.elDegApparent <= midEl;
 

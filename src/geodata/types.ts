@@ -68,6 +68,25 @@ export type BuildingFootprintCollection = {
   footprints: BuildingFootprint[];
 };
 
+export type BareAllYearZone = {
+  id: string;
+  label?: string;
+  ring: Array<{ lat: number; lon: number }>;
+};
+
+export type BareAllYearSectorTag = {
+  spotId: string;
+  startAzDeg: number;
+  endAzDeg: number;
+  label?: string;
+};
+
+export type BareAllYearZonesCollection = {
+  zones: BareAllYearZone[];
+  sectors: BareAllYearSectorTag[];
+  updatedAtUtc?: string;
+};
+
 export type MaskFromSurfaceOptions = {
   /** Observer height above bare ground in metres (default `0.4`). */
   hEyeM?: number;
@@ -129,6 +148,10 @@ export type MaskFromSurfaceOptions = {
   buildingBufferM?: number;
   /** Provenance source label for `buildingFootprints` (e.g. `'nrcan-aeb'`, `'osm'`, `'none'`). */
   buildingFootprintsSource?: BuildingFootprintCollection['source'];
+  /** Optional dead-tree polygon zones tagged `'bare_all_year'` (transmits in both leaf-on and leaf-off). */
+  bareAllYearZones?: readonly BareAllYearZone[];
+  /** Optional per-spot azimuth sectors tagged `'bare_all_year'` (wrap-safe `[startAzDeg, endAzDeg]`). */
+  bareAllYearSectors?: readonly BareAllYearSectorTag[];
   /** Dataset identifier recorded on emitted `Observation.source.dataset`. */
   datasetId?: string;
   /** ISO 8601 UTC timestamp for emitted `Observation.utc`. */
@@ -262,6 +285,8 @@ export type SurfaceAnalysisResult = {
     buildingBufferM: number;
     buildingFootprintsSource: string;
     buildingFootprintCount: number;
+    bareAllYearZoneCount?: number;
+    bareAllYearSectorCount?: number;
   };
 };
 
@@ -392,6 +417,7 @@ export type CanopyMapOptions = {
   maxCanopyM?: number;
   buildingFootprints?: readonly BuildingFootprint[];
   buildingBufferM?: number;
+  bareAllYearZones?: readonly BareAllYearZone[];
   width?: number;
   height?: number;
 };

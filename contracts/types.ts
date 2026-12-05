@@ -31,7 +31,12 @@ export type ObservationKind = 'lit' | 'shaded' | 'edgeSample' | 'skyScan' | 'geo
 
 export type LeafState = 'on' | 'off' | 'unknown';
 
-export type OccluderKind = 'terrain' | 'vegetation' | 'structure' | 'unknown';
+export type OccluderKind =
+  | 'terrain'
+  | 'vegetation'
+  | 'bare_all_year'
+  | 'structure'
+  | 'unknown';
 
 export type Observation = {
   spotId: string;
@@ -40,11 +45,23 @@ export type Observation = {
   sunElDeg: number;
   kind: ObservationKind;
   maskElDeg?: number; // for edgeSample / skyScan / geodata
+  /** Optional ±half-width in degrees for sky-scan elevation readings (default ±2°). */
+  maskElHalfWidthDeg?: number;
   azRangeDeg?: [number, number]; // bins this informs
   confidence: number; // 0–1
   leaf: LeafState;
-  source: { photoId?: string; dataset?: string };
-  /** Dominant occluder class for this observation; only 'vegetation' may transmit in leaf-off. */
+  source: {
+    photoId?: string;
+    dataset?: string;
+    scanMethod?: 'sweep' | 'manual-points';
+    compassMethod?: 'sun-lock' | 'magnetic' | 'manual';
+  };
+  /**
+   * Dominant occluder class for this observation:
+   * - `'vegetation'` transmits in `leaf === 'off'` only
+   * - `'bare_all_year'` (e.g., standing dead trees) transmits in both `leaf === 'on'` and `leaf === 'off'`
+   * - `'terrain'`, `'structure'`, and `'unknown'` remain opaque (`τ = 0`) year-round.
+   */
   occluder?: OccluderKind;
   /** Bare-earth terrain elevation angle floor (degrees) at this azimuth, when known. */
   terrainElDeg?: number;
@@ -56,7 +73,11 @@ export type HorizonMask = {
   binDeg: 1;
   lo: number[]; // length 360
   hi: number[]; // length 360
-  /** Optional length-360 occluder class per 1° bin. Only 'vegetation' may transmit in leaf-off. */
+  /**
+   * Optional length-360 occluder class per 1° bin:
+   * `'vegetation'` transmits in `leaf === 'off'` only; `'bare_all_year'` transmits
+   * in both `'on'` and `'off'`; `'terrain'`, `'structure'`, and `'unknown'` stay opaque (`τ = 0`).
+   */
   occluder?: OccluderKind[];
   /** Optional length-360 bare-earth terrain horizon floor (degrees) per 1° bin. */
   terrainElDeg?: number[];

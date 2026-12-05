@@ -76,17 +76,20 @@ anti-solar azimuth, so two edges at two known sun positions give H and the edge'
   Paper on grass is high contrast and easy to auto-detect.
 - Output: mask samples with uncertainty, merged like Tier A.
 
-### Tier C: Sky scan (optional, most accurate single visit)
+### Tier C: Sky scan (primary on-site measurement)
 Stand at the spot and sweep the phone along the skyline. Gyroscope and compass give the elevation of the obstacle tops directly
-(the Solar Pathfinder / SunEye method). One visit, no waiting for the sun, works on cloudy days.
-Strong candidate to become the default when the user is physically at the spot.
+(the Solar Pathfinder / SunEye method), with a tap-to-mark vertex fallback for desktop browsers or jittery sensors.
+- Default heading uses magnetic compass + regional declination (~12° W for PEC), with optional 1-tap **Sun Lock** (when sunny) and a **heading nudge slider** on the review strip.
+- Supports tagging azimuth spans as live trees (`'vegetation'`), standing dead trees (`'bare_all_year'`, bare-branch transmission in every season), house/wall (`'structure'`), or open/ground (`'terrain'`).
+- One visit, no waiting for the sun, works on cloudy days. Primary measurement flow when the user is physically at the spot.
 
 ---
 
-## 4. Part 3: Cross-check from geodata (no photos needed)
+## 4. Part 3: Geodata prior (low-confidence starting estimate)
 
-**This becomes the instant first answer:** drop a pin → compute the mask by ray-marching a surface model from the spot → the user sees
-an estimate in seconds, and photos then refine or correct it (trees grow, fences go up after the lidar flight).
+**2022 HRDEM lidar is a low-confidence starting estimate:** drop a pin → ray-march the 2022 surface model for an instant baseline when no field data exists, and any sky scan, photo, or user observation **overrides lidar** in the affected azimuth bins. Canopy changes fast here (tree clearing, emerald ash borer standing dead ash), so lidar cannot be kept current.
+- **Plain-language survey notice:** Whenever a spot's result still depends on 2022 survey bins along the sun path, the Result Card says so clearly in plain English (e.g., *"Estimate from the 2022 aerial survey — trees may have changed"*).
+- **Structure-only alignment check:** Skip lidar alignment investigations unless a sky scan disagrees with lidar by `> 5°` on `'structure'` (house) bins, which do not change.
 
 | Source | What it gives | Verify first |
 |---|---|---|
@@ -123,6 +126,7 @@ Sun arrives 09:40 · leaves 16:05 (EDT)
 [graph: W/m² vs clock time, sunlit periods marked by a band + label, not colour alone]
 Season (May–Sep): 4.5 h – 7.0 h   ▸ details
 ```
+When a spot's growing-season direct-sun range straddles a category threshold (`3 h` or `6 h`), the card states **`Borderline: full sun / part sun`** or **`Borderline: part sun / shade`** rather than forcing a single category. When bins on the sun path still rest on the 2022 lidar survey, the card states so in plain words.
 **Default view is the growing season, not a single date.** "Should I plant this here?" is a season question.
 Example of why (computed for Picton, 10 m treeline 8 m due south): **15.4 h of direct sun on Jun 21, 0.5 h on Sep 22.**
 A single-date answer would mislead.
@@ -151,16 +155,20 @@ Note that solar noon is about 13:10 on summer clocks, not 12:00. Sun timings mus
 
 ```ts
 type Spot = { id: string; lat: number; lon: number; elevM?: number; tz: string; heightAboveGroundM: number };
+type OccluderKind = 'terrain' | 'vegetation' | 'bare_all_year' | 'structure' | 'unknown';
 type Observation = {
   spotId: string; utc: string; sunAzDeg: number; sunElDeg: number;
   kind: 'lit' | 'shaded' | 'edgeSample' | 'skyScan' | 'geodata';
   maskElDeg?: number;            // for edgeSample / skyScan / geodata
+  maskElHalfWidthDeg?: number;   // default ±2° for skyScan
   azRangeDeg?: [number, number]; // bins this informs
   confidence: number;            // 0–1
   leaf: 'on' | 'off' | 'unknown';
-  source: { photoId?: string; dataset?: string };
+  occluder?: OccluderKind;
+  terrainElDeg?: number;
+  source: { photoId?: string; dataset?: string; scanMethod?: 'sweep' | 'manual-points'; compassMethod?: 'sun-lock' | 'magnetic' | 'manual' };
 };
-type HorizonMask = { spotId: string; leaf: 'on'|'off'; binDeg: 1; lo: number[]; hi: number[] }; // length 360
+type HorizonMask = { spotId: string; leaf: 'on'|'off'; binDeg: 1; lo: number[]; hi: number[]; occluder?: OccluderKind[]; terrainElDeg?: number[] }; // length 360
 type DayResult = {
   date: string; directSunH: [number, number]; // [min, max] from mask interval
   intervals: { start: string; end: string }[];  // local clock time
@@ -178,8 +186,8 @@ type DayResult = {
 | 1a | Solar engine | Passes all fixtures within tolerance; both scenarios reproduce within ±2 min / ±0.05 h |
 | 1b | Photo intake | 20 real photos parsed; correct UTC on all with EXIF; clear rejection of stripped ones |
 | 2 | Tier A analysis + result card | ≥ 90% lit/shaded accuracy on 50 hand-labelled photos of your yard; end-to-end flow ≤ 3 screens |
-| 3 | Geodata prior | Mask from HRDEM for 3 test spots agrees with sky scan / photos within ±3° on the sun path |
-| 4 | Tier B, Tier C, native album scan | Each improves the uncertainty band on test spots |
+| 3 | Geodata prior | Low-confidence HRDEM prior (`3 m–2 km`), footprints, leaf-off vegetation transmission; skip alignment debug unless `'structure'` bins disagree `> 5°` |
+| 4 | Tier C sky scan (primary), `'bare_all_year'` dead trees, Tier B, native album scan | **Working-model bar:** correct growing-season category (`full >=6 h`, `part 3–6 h`, `shade <3 h`, or explicit `borderline` when straddling a boundary) and total direct-sun hours within `±1 h` at test spots; arrive/leave times target `±30 min` (`±45 min` acceptable) on observed clear days |
 
 **Ground truth plan:** pick 3 spots in your yard (open, west-shaded, south-treeline) and log observed sun-on and sun-off
 times on 2–3 clear days. That gives real accuracy numbers rather than the agents' self-reports.

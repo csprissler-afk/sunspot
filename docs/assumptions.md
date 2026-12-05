@@ -12,12 +12,12 @@ In the app UI, any Result Card figure under **Details** that depends on uncalibr
 
 ---
 
-## 1. Bare-Branch (Leaf-Off) Vegetation Transmission
+## 1. Bare-Branch Vegetation & Year-Round Dead-Tree (`bare_all_year`) Transmission
 
 | Constant | Current Default | Where Used | Physical Meaning | How We Will Calibrate It |
 |---|---|---|---|---|
-| `DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE` (`τ_beam`) | `0.40` | `src/engine/mask.ts`, `src/engine/day.ts`, `src/analysis/seasonPresenter.ts` | Fraction of direct-normal beam irradiance (`DNI`) passing through bare deciduous branches when `leaf === 'off'`, `occluder === 'vegetation'`, and `el > terrainElDeg`. Low bound of leaf-off range uses `0` (evergreen/opaque). | On clear leaf-off days (starting **Dec 9**), record paired phone light-meter readings (`openReading`, `underCanopyReading`, optional `ambientShadeReading`) at the spot and run `estimateTauBeamFromLightMeter` in `tools/geo/validateGroundTruth.ts` (`--meter-open`, `--meter-canopy`, `--meter-shade`, `--meter-time`). Compare inferred `τ_beam` across the wooded strips against `0.40`. |
-| `DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE` (`τ_diffuse`) | `0.50` | `src/engine/mask.ts` (`effectiveSvf`), `src/engine/day.ts`, `src/analysis/seasonPresenter.ts` | Fraction of sky diffuse irradiance (`DHI`) transmitting through vegetation bins between `terrainElDeg` and `maskEl` when `leaf === 'off'`. | On uniform overcast winter days (or under hand-shaded pyranometer/light-meter dome blocking the solar disc), measure open-sky diffuse vs under-canopy diffuse brightness at multiple sky conditions and fit weighted `effectiveSvf`. |
+| `DEFAULT_LEAF_OFF_BEAM_TRANSMITTANCE` (`τ_beam`) | `0.40` | `src/engine/mask.ts`, `src/engine/day.ts`, `src/analysis/seasonPresenter.ts` | Fraction of direct-normal beam irradiance (`DNI`) passing through bare branches when `el > terrainElDeg`: applies to `'vegetation'` in `leaf === 'off'`, and **year-round** (`leaf === 'on'` and `'off'`) to `'bare_all_year'` (standing dead ash / leafless trees). Direct-sun category (`full >=6 h`, `part 3-6 h`, `shade <3 h`) remains strictly unobstructed direct sun, with summer filtered hours & DLI range shown alongside. | On clear leaf-off days (starting **Dec 9**) and under dead ash in summer, record paired phone light-meter readings (`openReading`, `underCanopyReading`, optional `ambientShadeReading`) at the spot and run `estimateTauBeamFromLightMeter` in `tools/geo/validateGroundTruth.ts` (`--meter-open`, `--meter-canopy`, `--meter-shade`, `--meter-time`). Compare inferred `τ_beam` across the wooded strips against `0.40`. |
+| `DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE` (`τ_diffuse`) | `0.50` | `src/engine/mask.ts` (`effectiveSvf`), `src/engine/day.ts`, `src/analysis/seasonPresenter.ts` | Fraction of sky diffuse irradiance (`DHI`) transmitting through bins between `terrainElDeg` and `maskEl` for `'vegetation'` when `leaf === 'off'` and **year-round** (`'on'` and `'off'`) for `'bare_all_year'`. | On uniform overcast days (or under hand-shaded pyranometer/light-meter dome blocking the solar disc), measure open-sky diffuse vs under-canopy diffuse brightness at multiple sky conditions and fit weighted `effectiveSvf`. |
 
 ---
 
@@ -68,3 +68,14 @@ In the app UI, any Result Card figure under **Details** that depends on uncalibr
 | `DEFAULT_MIN_OBSERVATION_CONFIDENCE` | `0.5` | `src/analysis/maskUpdater.ts`, `src/analysis/classicalClassifier.ts` | Minimum classification confidence to update horizon bins (excludes mixed/dappled shadows `< 0.5`). | Evaluate false-lit/false-shaded error rate across confidence bins on real garden spot photos captured at the 3 test sites. |
 | `DEFAULT_CLASSICAL_WEIGHTS` | `{ bias: 1.8, wCluster: 1.8, ... }` | `src/analysis/classicalClassifier.ts` | Logistic weights trained solely on `SBUTrainSample` (197 images) for on-device lit/shaded photo scoring. | Audit against real labelled garden-ground photos from our phone test corpus; recalibrate decision bias/weights only on an independent training split. |
 | `DEFAULT_MAX_BIN_WIDTH_DEG` / `MAX_FACTUAL_UNCERTAINTY_H` | `5°` / `2.0 h` | `src/analysis/maskUpdater.ts`, `src/analysis/seasonPresenter.ts` | SPEC §2 coverage threshold (`hi - lo <= 5°` per crossed bin) and Result Card honesty cutoff (`<= 2.0 h` daily span before hiding single-value energy tiles). | UX-driven honesty invariants; adjust only if user field trials show confusion near the `2.0 h` cutoff. |
+
+---
+
+## 6. Tier C Sky Scan Sensor & Compass Assumptions
+
+| Constant | Current Default | Where Used | Physical Meaning | How We Will Calibrate It |
+|---|---|---|---|---|
+| `DEFAULT_SKY_SCAN_HALF_WIDTH_DEG` | `±2.0°` | `src/intake/skyScan.ts`, `src/analysis/maskUpdater.ts` | Default half-width (`[el - 2°, el + 2°]`) emitted around phone pitch horizon trace (`skyScan`), accounting for handheld aim wobble and reticle alignment. | Compare repeat sky-scan sweeps against observed clear-day sun arrival/departure elevations (`el` error `≤ 2°` RMSE). |
+| `DEFAULT_SCAN_MAX_GAP_INTERP_DEG` | `10°` | `src/intake/skyScan.ts` | Maximum azimuthal gap across which consecutive sweep samples are linearly interpolated into 1° skyline bins (wider gaps remain unscanned). | Verify sweep coverage continuity across panning speeds (~`5–15°/s`) on real phones. |
+| `DEFAULT_PEC_MAGNETIC_DECLINATION_DEG` | `-12.0°` (`12° W`) | `src/intake/skyScan.ts` | Regional magnetic declination (~`12° W` in Prince Edward County) converting magnetic heading toward true north when `compassMethod === 'magnetic'`. | Optional 1-tap **Sun Lock** zeros true-north heading directly from solar azimuth when sunny; review-strip **heading nudge slider** lets users align stationary house landmarks (`'structure'`). |
+| `DEFAULT_STRUCTURE_DISCREPANCY_DEG` | `5.0°` | `src/analysis/maskUpdater.ts` | Minimum sky-scan vs 2022 lidar elevation disagreement on `'structure'` (house/building) bins before flagging an alignment hint. Fast-changing `'vegetation'` bins override lidar silently without alignment alerts. | Validate on `corridor-south` and `corridor-north` sky scans against the static south house roofline. |

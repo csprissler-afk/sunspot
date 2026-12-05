@@ -1,6 +1,7 @@
 import {
   HORIZON_MASK_BINS,
   type HorizonMask,
+  type LeafState,
   type OccluderKind,
 } from '../../contracts/types';
 
@@ -40,6 +41,7 @@ function isValidOccluderKind(value: unknown): value is OccluderKind {
   return (
     value === 'terrain' ||
     value === 'vegetation' ||
+    value === 'bare_all_year' ||
     value === 'structure' ||
     value === 'unknown'
   );
@@ -86,7 +88,7 @@ export function validateHorizonMask(mask: HorizonMask): void {
       const occluder = mask.occluder[i];
       if (!isValidOccluderKind(occluder)) {
         throw new Error(
-          `Invalid HorizonMask.occluder[${i}]=${String(occluder)}; expected 'terrain' | 'vegetation' | 'structure' | 'unknown'.`,
+          `Invalid HorizonMask.occluder[${i}]=${String(occluder)}; expected 'terrain' | 'vegetation' | 'bare_all_year' | 'structure' | 'unknown'.`,
         );
       }
     }
@@ -112,6 +114,35 @@ export function validateHorizonMask(mask: HorizonMask): void {
       }
     }
   }
+}
+
+/**
+ * Returns `true` when an obstructed bin's occluder permits partial bare-branch
+ * transmission under `leaf`:
+ * - `'bare_all_year'` (standing dead trees) transmits in both `'on'` and `'off'`
+ * - `'vegetation'` transmits in `'off'` only
+ * - `'terrain'`, `'structure'`, `'unknown'`, or `undefined` remain strictly opaque (`τ = 0`).
+ */
+export function isTransmittingOccluder(
+  occluder: OccluderKind | undefined,
+  leaf: LeafState,
+): boolean {
+  if (occluder === 'bare_all_year') return true;
+  if (occluder === 'vegetation') return leaf === 'off';
+  return false;
+}
+
+/**
+ * Returns `true` if `mask.occluder` is present and at least one azimuth bin
+ * transmits under `mask.leaf` (`'bare_all_year'` year-round, or `'vegetation'` when `'off'`).
+ */
+export function hasTransmittingOccluder(mask: HorizonMask): boolean {
+  const occluder = mask.occluder;
+  if (!occluder) return false;
+  for (let i = 0; i < occluder.length; i++) {
+    if (isTransmittingOccluder(occluder[i], mask.leaf)) return true;
+  }
+  return false;
 }
 
 /**
@@ -182,10 +213,13 @@ export function svf(mask: HorizonMask): number {
 
 /**
  * Effective isotropic sky-view factor accounting for partial diffuse sky transmission
- * through deciduous `'vegetation'` canopies above `terrainElDeg` when `mask.leaf === 'off'`.
+ * through bare-branch canopies above `terrainElDeg`:
+ * - `'vegetation'` when `mask.leaf === 'off'`
+ * - `'bare_all_year'` in both `mask.leaf === 'on'` and `mask.leaf === 'off'`
  *
- * Non-vegetation occluders (`'terrain'`, `'structure'`, `'unknown'`) remain strictly opaque.
- * Identical to `svf(mask)` whenever `mask.leaf !== 'off'` or `mask.occluder` is absent.
+ * Non-transmitting occluders (`'terrain'`, `'structure'`, `'unknown'`, and `'vegetation'`
+ * when `mask.leaf === 'on'`) remain strictly opaque. Identical to `svf(mask)` when no
+ * transmitting bins are active or `leafOffDiffuseTransmittance === 0`.
  */
 export function effectiveSvf(
   mask: HorizonMask,
@@ -199,7 +233,7 @@ export function effectiveSvf(
   );
 
   const occluder = mask.occluder;
-  if (mask.leaf !== 'off' || !occluder || tauDiffuse === 0) {
+  if (!occluder || tauDiffuse === 0 || !hasTransmittingOccluder(mask)) {
     return computeOpaqueSvf(mask);
   }
 
@@ -211,7 +245,7 @@ export function effectiveSvf(
     const midMask = Math.max(0, 0.5 * (lo + hi));
     const cosMask = Math.cos(midMask * DEG2RAD);
     const cosMask2 = cosMask * cosMask;
-    if (occluder[i] === 'vegetation') {
+    if (isTransmittingOccluder(occluder[i], mask.leaf)) {
       const terrainEl = Math.max(0, Math.min(midMask, terrainElArr?.[i] ?? 0));
       const cosTerrain = Math.cos(terrainEl * DEG2RAD);
       const cosTerrain2 = cosTerrain * cosTerrain;

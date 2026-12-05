@@ -14,7 +14,9 @@ import {
   DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE,
   effectiveSvf,
   evaluateDay,
+  hasTransmittingOccluder,
   hasVegetationOccluder,
+  isTransmittingOccluder,
   seasonSummary,
   sunPosition,
   svf,
@@ -612,5 +614,165 @@ describe('Phase 3B Solar Engine — Local terrain tilt & Condition (4) guard', (
     expect(missingAspectRes).toEqual(flatRes);
     expect(nanAspectRes).toEqual(flatRes);
     expect(missingAspectRes.energyKWhM2.clear).not.toBe(northRes.energyKWhM2.clear);
+  });
+});
+
+describe('Phase 4A Solar Engine — Standing dead trees (bare_all_year)', () => {
+  it('accepts bare_all_year in validateHorizonMask and resolves isTransmittingOccluder / hasTransmittingOccluder', () => {
+    const bareAllYearOn = makeTypedMask(PICTON_SPOT.id, 'on', 45, 45, 'bare_all_year', 8);
+    const bareAllYearOff = makeTypedMask(PICTON_SPOT.id, 'off', 45, 45, 'bare_all_year', 8);
+    const vegOn = makeTypedMask(PICTON_SPOT.id, 'on', 45, 45, 'vegetation', 8);
+    const vegOff = makeTypedMask(PICTON_SPOT.id, 'off', 45, 45, 'vegetation', 8);
+    const houseOn = makeTypedMask(PICTON_SPOT.id, 'on', 45, 45, 'structure', 8);
+    const noOcc = makeTypedMask(PICTON_SPOT.id, 'on', 45, 45);
+
+    expect(() => validateHorizonMask(bareAllYearOn)).not.toThrow();
+    expect(() => validateHorizonMask(bareAllYearOff)).not.toThrow();
+
+    expect(isTransmittingOccluder('bare_all_year', 'on')).toBe(true);
+    expect(isTransmittingOccluder('bare_all_year', 'off')).toBe(true);
+    expect(isTransmittingOccluder('bare_all_year', 'unknown')).toBe(true);
+    expect(isTransmittingOccluder('vegetation', 'off')).toBe(true);
+    expect(isTransmittingOccluder('vegetation', 'on')).toBe(false);
+    expect(isTransmittingOccluder('vegetation', 'unknown')).toBe(false);
+    expect(isTransmittingOccluder('terrain', 'off')).toBe(false);
+    expect(isTransmittingOccluder('structure', 'off')).toBe(false);
+    expect(isTransmittingOccluder('unknown', 'off')).toBe(false);
+    expect(isTransmittingOccluder(undefined, 'off')).toBe(false);
+
+    expect(hasTransmittingOccluder(bareAllYearOn)).toBe(true);
+    expect(hasTransmittingOccluder(bareAllYearOff)).toBe(true);
+    expect(hasTransmittingOccluder(vegOn)).toBe(false);
+    expect(hasTransmittingOccluder(vegOff)).toBe(true);
+    expect(hasTransmittingOccluder(houseOn)).toBe(false);
+    expect(hasTransmittingOccluder(noOcc)).toBe(false);
+
+    // Backwards-compatible hasVegetationOccluder remains strictly 'vegetation'
+    expect(hasVegetationOccluder(bareAllYearOn)).toBe(false);
+    expect(hasVegetationOccluder(vegOn)).toBe(true);
+    expect(hasVegetationOccluder(vegOff)).toBe(true);
+  });
+
+  it('transmits diffuse sky in effectiveSvf for bare_all_year in BOTH leaf=on and leaf=off while leaving svf() opaque', () => {
+    const bareAllYearOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'bare_all_year', 8);
+    const bareAllYearOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'bare_all_year', 8);
+    const vegOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'vegetation', 8);
+    const vegOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 8);
+    const houseOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'structure', 8);
+
+    const deg2rad = Math.PI / 180;
+    const cos50Sq = Math.cos(50 * deg2rad) ** 2;
+    const cos8Sq = Math.cos(8 * deg2rad) ** 2;
+    const expectedEff = cos50Sq + DEFAULT_LEAF_OFF_DIFFUSE_TRANSMITTANCE * (cos8Sq - cos50Sq);
+
+    expect(svf(bareAllYearOn)).toBeCloseTo(cos50Sq, 12);
+    expect(svf(bareAllYearOff)).toBeCloseTo(cos50Sq, 12);
+    expect(effectiveSvf(bareAllYearOn)).toBeCloseTo(expectedEff, 12);
+    expect(effectiveSvf(bareAllYearOff)).toBeCloseTo(expectedEff, 12);
+    expect(effectiveSvf(bareAllYearOn)).toBeCloseTo(effectiveSvf(vegOff), 12);
+    expect(effectiveSvf(vegOn)).toBe(svf(vegOn));
+    expect(effectiveSvf(houseOn)).toBe(svf(houseOn));
+    expect(effectiveSvf(bareAllYearOn, { leafOffDiffuseTransmittance: 0 })).toBe(svf(bareAllYearOn));
+
+    // When terrain floor >= mask elevation, extra diffuse transmission collapses to 0
+    const terrainAtTop = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'bare_all_year', 55);
+    expect(effectiveSvf(terrainAtTop)).toBeCloseTo(cos50Sq, 12);
+  });
+
+  it('transmits beam & diffuse irradiance for bare_all_year year-round (Jun 21 leaf=on & Dec 21 leaf=off), respects terrainElDeg, and gives zero directSunH credit', () => {
+    const deadOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'bare_all_year', 8);
+    const deadOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'bare_all_year', 8);
+    const vegOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'vegetation', 8);
+    const vegOff = makeTypedMask(PICTON_SPOT.id, 'off', 50, 50, 'vegetation', 8);
+    const houseOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'structure', 8);
+    const terrainOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'terrain', 8);
+    const unknownOn = makeTypedMask(PICTON_SPOT.id, 'on', 50, 50, 'unknown', 8);
+
+    // Winter (Dec 21, leaf='off'): bare_all_year matches leaf-off vegetation
+    const decDeadOff = evaluateDay('2026-12-21', PICTON_SPOT, deadOff);
+    const decVegOff = evaluateDay('2026-12-21', PICTON_SPOT, vegOff);
+    expect(decDeadOff).toEqual(decVegOff);
+    expect(decDeadOff.directSunH).toEqual([0, 0]);
+    expect(decDeadOff.category).toBe('shade');
+
+    // Summer (Jun 21, leaf='on'): bare_all_year transmits while live vegetation & structures stay opaque!
+    const junDeadOn = evaluateDay('2026-06-21', PICTON_SPOT, deadOn);
+    const junDeadOpaque = evaluateDay('2026-06-21', PICTON_SPOT, deadOn, {
+      leafOffBeamTransmittance: 0,
+      leafOffDiffuseTransmittance: 0,
+    });
+    const junVegOn = evaluateDay('2026-06-21', PICTON_SPOT, vegOn);
+    const junHouseOn = evaluateDay('2026-06-21', PICTON_SPOT, houseOn);
+    const junTerrainOn = evaluateDay('2026-06-21', PICTON_SPOT, terrainOn);
+    const junUnknownOn = evaluateDay('2026-06-21', PICTON_SPOT, unknownOn);
+
+    // Live vegetation, structure, terrain, and unknown are bit-for-bit identical to opaque baseline in summer
+    expect(junVegOn).toEqual(junDeadOpaque);
+    expect(junHouseOn).toEqual(junDeadOpaque);
+    expect(junTerrainOn).toEqual(junDeadOpaque);
+    expect(junUnknownOn).toEqual(junDeadOpaque);
+
+    // bare_all_year keeps unobstructed directSunH / intervals / lit / category identical to opaque!
+    expect(junDeadOn.directSunH).toEqual(junDeadOpaque.directSunH);
+    expect(junDeadOn.intervals).toEqual(junDeadOpaque.intervals);
+    expect(junDeadOn.category).toBe(junDeadOpaque.category);
+    expect(junDeadOn.series.map((p) => p.lit)).toEqual(junDeadOpaque.series.map((p) => p.lit));
+
+    // Meanwhile irradiance & DLI increase substantially from bare-branch filtered beam + diffuse
+    expect(junDeadOn.energyKWhM2.clear).toBeGreaterThan(junDeadOpaque.energyKWhM2.clear);
+    expect(junDeadOn.dliMol!).toBeGreaterThan(junDeadOpaque.dliMol!);
+
+    // Strictly zero partial credit in directSunH or category even with high-elevation 75° bare_all_year canopy in June
+    const tallDeadSummer = makeTypedMask(PICTON_SPOT.id, 'on', 75, 75, 'bare_all_year', 8);
+    const junTallDead = evaluateDay('2026-06-21', PICTON_SPOT, tallDeadSummer);
+    expect(junTallDead.directSunH).toEqual([0, 0]);
+    expect(junTallDead.intervals).toEqual([]);
+    expect(junTallDead.category).toBe('shade');
+    expect(junTallDead.series.every((p) => p.lit === false)).toBe(true);
+    expect(junTallDead.dliMol!).toBeGreaterThan(15);
+
+    // Beam transmission stays strictly 0 below terrainElDeg (8°) even under bare_all_year in summer
+    const morningLow = sunPosition(
+      '2026-06-21T06:00:00-04:00',
+      PICTON_SPOT.lat,
+      PICTON_SPOT.lon,
+      PICTON_SPOT.elevM,
+    );
+    expect(morningLow.elDegApparent).toBeGreaterThan(0);
+    expect(morningLow.elDegApparent).toBeLessThan(8);
+    const morningClear = clearSky('2026-06-21T06:00:00-04:00', PICTON_SPOT);
+    const morningPt = junDeadOn.series.find((p) => p.t === '06:00')!;
+    expect(morningPt.wM2).toBeCloseTo(morningClear.dhi * effectiveSvf(deadOn), 1);
+
+    // Mixed-bin mask: east (45..134°) bare_all_year, south (135..224°) vegetation, west (225..314°) structure
+    const makeMixed = (leaf: 'on' | 'off'): HorizonMask => ({
+      spotId: PICTON_SPOT.id,
+      leaf,
+      binDeg: 1,
+      lo: Array.from({ length: HORIZON_MASK_BINS }, () => 50),
+      hi: Array.from({ length: HORIZON_MASK_BINS }, () => 50),
+      occluder: Array.from({ length: HORIZON_MASK_BINS }, (_, a) =>
+        a >= 45 && a < 135
+          ? 'bare_all_year'
+          : a >= 135 && a < 225
+            ? 'vegetation'
+            : a >= 225 && a < 315
+              ? 'structure'
+              : 'terrain',
+      ),
+      terrainElDeg: Array.from({ length: HORIZON_MASK_BINS }, () => 8),
+    });
+
+    const mixedOn = evaluateDay('2026-06-21', PICTON_SPOT, makeMixed('on'));
+    const mixedOff = evaluateDay('2026-06-21', PICTON_SPOT, makeMixed('off'));
+    // In leaf='on', morning east dead trees transmit (09:00 EDT ~ az 89° in [45, 134]) while afternoon west structure (16:30 EDT ~ az 261° in [225, 314]) is opaque
+    const mixedOnEast = mixedOn.series.find((p) => p.t === '09:00')!;
+    const opaqueEast = junDeadOpaque.series.find((p) => p.t === '09:00')!;
+    const mixedOnWest = mixedOn.series.find((p) => p.t === '16:30')!;
+    const clearWest = clearSky('2026-06-21T16:30:00-04:00', PICTON_SPOT);
+    expect(mixedOnEast.wM2).toBeGreaterThan(opaqueEast.wM2 + 100);
+    expect(mixedOnWest.wM2).toBeCloseTo(clearWest.dhi * effectiveSvf(makeMixed('on')), 1);
+    // In leaf='off', south vegetation bins also open up for beam + diffuse
+    expect(mixedOff.energyKWhM2.clear).toBeGreaterThan(mixedOn.energyKWhM2.clear);
   });
 });

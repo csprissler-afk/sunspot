@@ -21,6 +21,7 @@ import type {
 import {
   REPORTS_DIR,
   loadTestSpots,
+  readBareAllYearZones,
   readBuildingFootprints,
   readSurfaceClip,
 } from './io.ts';
@@ -83,6 +84,7 @@ function countOccludersBy(
   const counts: Record<OccluderKind, number> = {
     terrain: 0,
     vegetation: 0,
+    bare_all_year: 0,
     structure: 0,
     unknown: 0,
   };
@@ -93,7 +95,7 @@ function countOccludersBy(
 }
 
 function formatOccluderSummary(counts: Record<OccluderKind, number>): string {
-  return `vegetation ${counts.vegetation} | structure ${counts.structure} | terrain ${counts.terrain} | unknown ${counts.unknown}`;
+  return `vegetation ${counts.vegetation} | bare_all_year ${counts.bare_all_year} | structure ${counts.structure} | terrain ${counts.terrain} | unknown ${counts.unknown}`;
 }
 
 function formatForecastRowValues(row: SpotSevenDayRow): {
@@ -230,14 +232,16 @@ async function main(): Promise<void> {
   const dsm2m = readSurfaceClip('dsm_2m');
   const dtm2m = readSurfaceClip('dtm_2m');
   const buildings = readBuildingFootprints();
+  const bareAllYear = readBareAllYearZones();
 
   const spots = loadTestSpots();
   fs.mkdirSync(REPORTS_DIR, { recursive: true });
   cleanupStalePerSpotFiles(REPORTS_DIR, new Set(spots.map((s) => s.id)));
 
-  const canopyMapSvg = geodata.renderCanopyMapSvg(dsm1m, dtm1m, spots, {
+  const canopyMapSvg = geodata.renderCanopyOverviewSvg(dsm1m, dtm1m, spots, {
     buildingFootprints: buildings?.footprints,
     buildingBufferM: 1.0,
+    bareAllYearZones: bareAllYear.zones,
   });
   fs.writeFileSync(
     path.join(REPORTS_DIR, 'canopy-map-40m.svg'),
@@ -257,7 +261,7 @@ async function main(): Promise<void> {
     `- **Generated (UTC):** ${new Date().toISOString()}`,
     '- **Zone 1 (0–100 m):** 1 m HRDEM DSM + 1 m HRDEM DTM (`z_ground` = 3×3 DTM mean, default `hEyeM = 0.4 m`, `d < 3.0 m` DSM requires canopy `≥ 1.5 m`)',
     '- **Zone 2 (100 m–2 km):** 2 m HRDEM mosaic DSM (combined) + 2 m mosaic DTM (`d >= 3.0 m`, separate terrain-only mask)',
-    `- **Occluder classifier:** Authoritative building footprints (\`${footprintSourceLabel}\`, ${footprintCount} polygons, +1.0 m buffer → \`structure\`; raised non-footprint obstacles → \`vegetation\`; bare earth → \`terrain\`), plus legacy 3×3 DSM roughness retained as \`diagnosticRoughnessOccluder\``,
+    `- **Occluder classifier:** Authoritative building footprints (\`${footprintSourceLabel}\`, ${footprintCount} polygons, +1.0 m buffer → \`structure\`; tagged standing dead-tree zones/sectors (${bareAllYear.zones.length} zones, ${bareAllYear.sectors.length} sectors) → \`bare_all_year\`; other raised obstacles → \`vegetation\`; bare earth → \`terrain\`), plus legacy 3×3 DSM roughness retained as \`diagnosticRoughnessOccluder\``,
     '- **Leaf state on raw lidar observations:** `leaf: "unknown"` (2022-10-01..24 campaign window spans autumn transition without swath-level dates)',
     '- **Canopy overview map:** `canopy-map-40m.svg` (40×40 m 1 m `DSM − DTM`, building footprints + 1 m buffer, 5 m GPS rings, snap indicators)',
     '- **Privacy:** Exact coordinates redacted; spots identified strictly by ID/label.',
@@ -276,6 +280,8 @@ async function main(): Promise<void> {
       buildingFootprints: buildings?.footprints,
       buildingBufferM: 1.0,
       buildingFootprintsSource: buildings?.source ?? 'none',
+      bareAllYearZones: bareAllYear.zones,
+      bareAllYearSectors: bareAllYear.sectors,
     });
 
     const snapRaw = geodata.findNearestLowCanopySpot(spot, dsm1m, dtm1m, {

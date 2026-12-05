@@ -11,7 +11,12 @@ import {
   pointInBufferedFootprintsEnu,
   tiltedBeamIrradianceFactor,
 } from './raymarch.ts';
-import type { BuildingFootprint, SurfaceGrid } from './types.ts';
+import type {
+  BareAllYearSectorTag,
+  BareAllYearZone,
+  BuildingFootprint,
+  SurfaceGrid,
+} from './types.ts';
 
 function makeEnuGrid(
   halfSpanM: number,
@@ -889,5 +894,126 @@ describe('Phase 3B building-footprint occluder classifier, roughness diagnostic 
     expect(fallbackTilt.sampleCount).toBe(rawTilt.sampleCount);
     expect(fallbackTilt.slopeDeg).toBeCloseTo(rawTilt.slopeDeg, 3);
     expect(fallbackTilt.excludedBuildingCells).toBe(0);
+  });
+
+  it('tags bare_all_year via polygons and wrap-safe azimuth sectors across Zone 1 & Zone 2 while keeping structure and terrain opaque', () => {
+    // Zone 1 (0..45 m):
+    // - North/NNE [-8..8, 12..22]: live trees (DSM = 93 m), covered by wrap-around sector 350°..15° -> 'bare_all_year'
+    // - East [12..22, -6..6]: standing dead trees (DSM = 94 m), inside BareAllYearZone polygon -> 'bare_all_year'
+    // - South [-6..6, -22..-12]: house footprint (DSM = 89 m) overlapped by dead-tree polygon + sector -> MUST STAY 'structure'!
+    // - West [-22..-12, -6..6]: live trees (DSM = 92 m), untagged -> 'vegetation'
+    // - SE [12..20, -20..-12]: bare terrain ridge (DTM = DSM = 86 m) overlapped by sector -> MUST STAY 'terrain'!
+    const dtm1 = makeEnuGrid(55, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= 12 && e <= 20 && n <= -12 && n >= -20) return 86;
+      return 80;
+    });
+    const dsm1 = makeEnuGrid(55, 1, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) => {
+      if (e >= 12 && e <= 20 && n <= -12 && n >= -20) return 86;
+      if (n >= 12 && n <= 22 && Math.abs(e) <= 8) return 93;
+      if (e >= 12 && e <= 22 && Math.abs(n) <= 6) return 94;
+      if (n <= -12 && n >= -22 && Math.abs(e) <= 6) return 89;
+      if (e <= -12 && e >= -22 && Math.abs(n) <= 6) return 92;
+      return 80;
+    });
+
+    // Zone 2 (20 m grid): NE [200..300, 200..300] elevated trees tagged via polygon
+    const farDtm = makeEnuGrid(420, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, () => 80);
+    const farDsm = makeEnuGrid(420, 20, PICTON_SPOT.lat, PICTON_SPOT.lon, (e, n) =>
+      e >= 200 && e <= 300 && n >= 200 && n <= 300 ? 120 : 80,
+    );
+
+    const southHouse = makeEnuFootprint('south-house', [
+      [-6, -22],
+      [6, -22],
+      [6, -12],
+      [-6, -12],
+      [-6, -22],
+    ]);
+
+    const toRing = (pts: Array<[number, number]>) =>
+      pts.map(([e, n]) => {
+        const ll = enuToLatLon(e, n, PICTON_SPOT.lat, PICTON_SPOT.lon);
+        return { lat: ll.latDeg, lon: ll.lonDeg };
+      });
+
+    const zones: BareAllYearZone[] = [
+      {
+        id: 'dead-east',
+        label: 'East Dead Ash',
+        ring: toRing([
+          [11, -7],
+          [23, -7],
+          [23, 7],
+          [11, 7],
+          [11, -7],
+        ]),
+      },
+      {
+        id: 'overlap-house-and-far-ne',
+        label: 'Wide Overlap Zone',
+        ring: toRing([
+          [-10, -25],
+          [10, -25],
+          [10, -10],
+          [-10, -10],
+          [-10, -25],
+        ]),
+      },
+      {
+        id: 'dead-far-ne',
+        label: 'Zone 2 Dead Pines',
+        ring: toRing([
+          [180, 180],
+          [320, 180],
+          [320, 320],
+          [180, 320],
+          [180, 180],
+        ]),
+      },
+    ];
+
+    const sectors: BareAllYearSectorTag[] = [
+      // Wrap-around across North (350°..15°) covering live trees
+      { spotId: PICTON_SPOT.id, startAzDeg: 350, endAzDeg: 15, label: 'North wrap' },
+      // Sector overlapping SE bare terrain + South house -> must NOT override 'terrain' or 'structure'
+      { spotId: PICTON_SPOT.id, startAzDeg: 130, endAzDeg: 190, label: 'South overlap' },
+      // Sector belonging to ANOTHER spot -> ignored for PICTON_SPOT
+      { spotId: 'other-spot', startAzDeg: 260, endAzDeg: 280, label: 'Other spot' },
+    ];
+
+    const res = analyzeSurface(PICTON_SPOT, dsm1, dtm1, {
+      radiusM: 45,
+      terrainRadiusM: 400,
+      farDsm,
+      farDtm,
+      dtmStepM: 10,
+      spotErrorM: 1,
+      buildingFootprints: [southHouse],
+      bareAllYearZones: zones,
+      bareAllYearSectors: sectors,
+    });
+
+    // Zone 1 wrap sector -> 'bare_all_year' on 355°, 0°, 10° across leafOnMask, leafOffMask, observations
+    for (const az of [355, 0, 10]) {
+      expect(res.bins[az]!.occluder).toBe('bare_all_year');
+      expect(res.leafOnMask.occluder![az]).toBe('bare_all_year');
+      expect(res.leafOffMask.occluder![az]).toBe('bare_all_year');
+      expect(res.observations[az]!.occluder).toBe('bare_all_year');
+    }
+    // Zone 1 polygon East -> 'bare_all_year'
+    expect(res.bins[90]!.occluder).toBe('bare_all_year');
+    // Zone 2 (farDsm) polygon NE (az = 45°) -> 'bare_all_year'
+    expect(res.bins[45]!.dominantZone).toBe('dsm-2km');
+    expect(res.bins[45]!.occluder).toBe('bare_all_year');
+
+    // Hard invariant: building footprint stays 'structure' even though overlapped by BOTH zone & sector!
+    expect(res.bins[180]!.occluder).toBe('structure');
+    expect(res.leafOnMask.occluder![180]).toBe('structure');
+    // Hard invariant: bare terrain ridge stays 'terrain' even inside sector 130..190°!
+    expect(res.bins[135]!.occluder).toBe('terrain');
+    // West untagged trees stay 'vegetation' (other-spot sector ignored)
+    expect(res.bins[270]!.occluder).toBe('vegetation');
+    expect(res.assumptions.bareAllYearZoneCount).toBe(3);
+    expect(res.assumptions.bareAllYearSectorCount).toBe(2);
   });
 });

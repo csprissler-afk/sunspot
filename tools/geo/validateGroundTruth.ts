@@ -19,6 +19,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { HorizonMask, Spot } from '../../contracts/types.ts';
 import type {
+  BareAllYearZonesCollection,
   BuildingFootprintCollection,
   GroundTruthComparison,
   GroundTruthEntry,
@@ -31,8 +32,10 @@ import {
   REPORTS_DIR,
   loadGroundTruthEntries,
   loadTestSpots,
+  readBareAllYearZones,
   readBuildingFootprints,
   readSurfaceClip,
+  saveBareAllYearZones,
   saveGroundTruthEntries,
   saveUpdatedTestSpots,
   upsertSpotWithOffset,
@@ -73,6 +76,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
   spotLabels: Map<string, string>;
   clips: ClipBundle | null;
   buildings: BuildingFootprintCollection | null;
+  bareAllYear: BareAllYearZonesCollection;
 }> {
   const geodata = await import('../../src/geodata/index.ts');
   const loadedSpots = loadTestSpots();
@@ -81,6 +85,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
   const spotLabels = new Map<string, string>();
   const clips = tryLoadClips();
   const buildings = readBuildingFootprints();
+  const bareAllYear = readBareAllYearZones();
 
   for (const s of loadedSpots) {
     spotLabels.set(s.id, s.label);
@@ -103,6 +108,8 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
         buildingFootprints: buildings?.footprints,
         buildingBufferM: 1.0,
         buildingFootprintsSource: buildings?.source ?? 'none',
+        bareAllYearZones: bareAllYear.zones,
+        bareAllYearSectors: bareAllYear.sectors,
       });
       spotsById.set(s.id, {
         ...s,
@@ -118,7 +125,7 @@ async function loadSpotsAndMasks(forceRecompute = false): Promise<{
     }
   }
 
-  return { loadedSpots, spotsById, masksBySpotId, spotLabels, clips, buildings };
+  return { loadedSpots, spotsById, masksBySpotId, spotLabels, clips, buildings, bareAllYear };
 }
 
 function escapeHtml(s: string): string {
@@ -162,6 +169,22 @@ type InteractiveMapAnchor = {
   lon: number;
 };
 
+type InteractiveMapBareZone = {
+  id: string;
+  label: string;
+  centroidEastM: number;
+  centroidNorthM: number;
+  ringEnu: Array<{ eastM: number; northM: number }>;
+};
+
+type InteractiveMapBareSector = {
+  index: number;
+  spotId: string;
+  startAzDeg: number;
+  endAzDeg: number;
+  label: string;
+};
+
 type InteractiveMapPayload = {
   available: boolean;
   spanM: number;
@@ -169,6 +192,8 @@ type InteractiveMapPayload = {
   cells: Array<{ eastM: number; northM: number; chmM: number | null }>;
   footprints: InteractiveMapFootprint[];
   anchors: InteractiveMapAnchor[];
+  bareZones: InteractiveMapBareZone[];
+  bareSectors: InteractiveMapBareSector[];
   spots: Array<{
     id: string;
     label: string;
@@ -197,6 +222,7 @@ async function buildInteractiveMapPayload(
   loadedSpots: readonly LoadedSpot[],
   clips: ClipBundle | null,
   buildings: BuildingFootprintCollection | null,
+  bareAllYear: BareAllYearZonesCollection,
   centerLat: number,
   centerLon: number,
 ): Promise<InteractiveMapPayload> {
@@ -208,6 +234,8 @@ async function buildInteractiveMapPayload(
       cells: [],
       footprints: [],
       anchors: [],
+      bareZones: [],
+      bareSectors: [],
       spots: [],
     };
   }
@@ -340,7 +368,47 @@ async function buildInteractiveMapPayload(
     };
   });
 
-  return { available: true, spanM, halfSpanM, cells, footprints, anchors, spots };
+  const bareZones: InteractiveMapBareZone[] = bareAllYear.zones
+    .filter((z) => z.ring && z.ring.length >= 3)
+    .map((z, idx) => {
+      let sumE = 0;
+      let sumN = 0;
+      const ringEnu = z.ring.map((pt) => {
+        const enu = geodata.latLonToEnu(pt.lat, pt.lon, centerLat, centerLon);
+        const eastM = Number(enu.eastM.toFixed(2));
+        const northM = Number(enu.northM.toFixed(2));
+        sumE += eastM;
+        sumN += northM;
+        return { eastM, northM };
+      });
+      return {
+        id: z.id,
+        label: z.label?.trim() || `Dead trees ${idx + 1}`,
+        centroidEastM: Number((sumE / ringEnu.length).toFixed(2)),
+        centroidNorthM: Number((sumN / ringEnu.length).toFixed(2)),
+        ringEnu,
+      };
+    });
+
+  const bareSectors: InteractiveMapBareSector[] = bareAllYear.sectors.map((s, idx) => ({
+    index: idx,
+    spotId: s.spotId,
+    startAzDeg: s.startAzDeg,
+    endAzDeg: s.endAzDeg,
+    label: s.label?.trim() || 'dead trees',
+  }));
+
+  return {
+    available: true,
+    spanM,
+    halfSpanM,
+    cells,
+    footprints,
+    anchors,
+    bareZones,
+    bareSectors,
+    spots,
+  };
 }
 
 function renderLocalHtmlPage(
@@ -428,6 +496,11 @@ function renderLocalHtmlPage(
     .trilat-target-row label { flex-direction: row; align-items: center; gap: 0.3rem; cursor: pointer; }
     .trilat-target-row input[type="radio"] { min-height: auto; margin: 0; }
     .corner-dot, .trilat-pin { cursor: pointer; }
+    .dead-tree-box { border: 1.5px solid #E69F00; background: #fffbf2; padding: 0.75rem; margin-top: 0.75rem; }
+    .dead-tree-box h3 { font-size: 0.98rem; margin: 0 0 0.5rem; }
+    .dead-tags-list { display: flex; flex-direction: column; gap: 0.35rem; margin-top: 0.6rem; font-size: 0.85rem; }
+    .dead-tag-row { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; background: #fff; border: 1px solid #000; padding: 0.3rem 0.5rem; }
+    .dead-tag-row button { min-height: 32px; padding: 0.25rem 0.6rem; font-size: 0.82rem; background: #fff; color: #000; }
   </style>
 </head>
 <body>
@@ -452,6 +525,7 @@ function renderLocalHtmlPage(
                 <span><span class="swatch" style="background:#D55E00"></span>15–22 m</span>
                 <span><span class="swatch" style="background:#003B5C"></span>≥ 22 m</span>
                 <span><span class="swatch" style="background:rgba(196,60,57,0.28); border:1.5px solid #9e1f1c;"></span>Building footprint (+1 m buffer)</span>
+                <span><span class="swatch" style="background:rgba(230,159,0,0.28); border:1.5px dashed #E69F00;"></span>Dead trees (bare all year)</span>
                 <span><span class="swatch" style="background:#0072B2; border-radius:50%;"></span>Corner / offset anchor</span>
               </div>
             </div>
@@ -599,6 +673,52 @@ function renderLocalHtmlPage(
                   <button type="submit">Place / Update spot by offset</button>
                 </div>
               </form>
+              <div class="dead-tree-box">
+                <h3>Tag dead trees (bare all year)</h3>
+                <p style="font-size:0.84rem; margin:0 0 0.5rem;">Standing dead trees transmit bare-branch light year-round (even Jun–Sep) while buffered building footprints always stay opaque. Coordinates convert server-side to gitignored <code>data/bare-all-year-zones.json</code>.</p>
+                <div class="actions-row" style="margin-top:0; margin-bottom:0.5rem;">
+                  <button type="button" id="toggleDrawDeadZoneBtn">Draw dead-tree zone on map</button>
+                  <button type="button" class="secondary" id="undoDeadZoneBtn" style="display:none;">Undo vertex</button>
+                  <button type="button" class="secondary" id="cancelDeadZoneBtn" style="display:none;">Cancel</button>
+                </div>
+                <form method="POST" action="/bare-all-year/zone" id="saveDeadZoneForm" style="display:none; margin-bottom:0.65rem;">
+                  <div class="offset-grid">
+                    <label>
+                      Dead-tree zone label
+                      <input type="text" name="label" id="deadZoneLabelInput" placeholder="e.g. Standing dead ash cluster" />
+                    </label>
+                  </div>
+                  <input type="hidden" name="vertices" id="deadZoneVerticesInput" value="[]" />
+                  <div class="offset-preview" id="deadZonePreviewText">Click 3 or more vertices on the 40×40 m map.</div>
+                  <div class="actions-row">
+                    <button type="submit" class="accent">Save Dead-Tree Zone</button>
+                  </div>
+                </form>
+                <form method="POST" action="/bare-all-year/sector" id="saveDeadSectorForm">
+                  <div class="offset-grid">
+                    <label>
+                      Sector spot
+                      <select name="spotId">${optsHtml}</select>
+                    </label>
+                    <label>
+                      Start azimuth (°)
+                      <input type="number" name="startAzDeg" min="0" max="359" step="1" value="150" required />
+                    </label>
+                    <label>
+                      End azimuth (°)
+                      <input type="number" name="endAzDeg" min="0" max="360" step="1" value="210" required />
+                    </label>
+                    <label>
+                      Label (optional)
+                      <input type="text" name="label" placeholder="Dead ash" />
+                    </label>
+                  </div>
+                  <div class="actions-row">
+                    <button type="submit" class="secondary">Add bare-all-year sector</button>
+                  </div>
+                </form>
+                <div class="dead-tags-list" id="deadTagsList"></div>
+              </div>
             </div>
           </div>`
         : '<p>Clips not found in <code>data/geodata/clips/</code>. Run <code>node tools/geo/fetchClips.ts</code> to enable the interactive 40×40 m canopy map.</p>'
@@ -773,6 +893,39 @@ function renderLocalHtmlPage(
       });
       poly.appendChild(el('title', {}, fp.label + ' (' + fp.source + ')'));
       fpGroup.appendChild(poly);
+    }
+    for (const bz of MAP_DATA.bareZones || []) {
+      if (!bz.ringEnu || bz.ringEnu.length < 3) continue;
+      const ptsStr = bz.ringEnu
+        .map((pt) => toX(pt.eastM).toFixed(1) + ',' + toY(pt.northM).toFixed(1))
+        .join(' ');
+      fpGroup.appendChild(el('polygon', {
+        points: ptsStr,
+        fill: 'rgba(230,159,0,0.22)',
+        stroke: '#000',
+        'stroke-width': 3.2,
+        'stroke-dasharray': '6 3',
+      }));
+      const bzPoly = el('polygon', {
+        points: ptsStr,
+        fill: 'none',
+        stroke: '#E69F00',
+        'stroke-width': 2.2,
+        'stroke-dasharray': '6 3',
+      });
+      bzPoly.appendChild(el('title', {}, bz.label + ' (bare all year)'));
+      fpGroup.appendChild(bzPoly);
+      fpGroup.appendChild(el('text', {
+        x: toX(bz.centroidEastM).toFixed(1),
+        y: toY(bz.centroidNorthM).toFixed(1),
+        'text-anchor': 'middle',
+        'font-size': 10,
+        'font-weight': 700,
+        fill: '#000',
+        stroke: '#fff',
+        'stroke-width': 3,
+        'paint-order': 'stroke',
+      }, bz.label));
     }
     baseGroup.appendChild(fpGroup);
 
@@ -1258,6 +1411,53 @@ function renderLocalHtmlPage(
           }
         }
       }
+
+      if (draftDeadVertices.length > 0) {
+        const ptsStr = draftDeadVertices
+          .map((pt) => toX(pt.eastM).toFixed(1) + ',' + toY(pt.northM).toFixed(1))
+          .join(' ');
+        if (draftDeadVertices.length >= 3) {
+          clippedOverlay.appendChild(el('polygon', {
+            points: ptsStr,
+            fill: 'rgba(230,159,0,0.28)',
+            stroke: '#E69F00',
+            'stroke-width': 2.2,
+            'stroke-dasharray': '5 3',
+          }));
+        } else if (draftDeadVertices.length === 2) {
+          clippedOverlay.appendChild(el('line', {
+            x1: toX(draftDeadVertices[0].eastM),
+            y1: toY(draftDeadVertices[0].northM),
+            x2: toX(draftDeadVertices[1].eastM),
+            y2: toY(draftDeadVertices[1].northM),
+            stroke: '#E69F00',
+            'stroke-width': 2.2,
+            'stroke-dasharray': '5 3',
+          }));
+        }
+        draftDeadVertices.forEach((pt, idx) => {
+          const vx = toX(pt.eastM);
+          const vy = toY(pt.northM);
+          overlayGroup.appendChild(el('circle', {
+            cx: vx,
+            cy: vy,
+            r: 5,
+            fill: '#E69F00',
+            stroke: '#000',
+            'stroke-width': 1.5,
+          }));
+          overlayGroup.appendChild(el('text', {
+            x: vx + 7,
+            y: vy - 5,
+            'font-size': 9.5,
+            'font-weight': 700,
+            fill: '#000',
+            stroke: '#fff',
+            'stroke-width': 2.5,
+            'paint-order': 'stroke',
+          }, 'v' + (idx + 1)));
+        });
+      }
     }
 
     svg.addEventListener('pointermove', (ev) => {
@@ -1299,21 +1499,115 @@ function renderLocalHtmlPage(
       );
     });
 
+    const toggleDrawDeadZoneBtn = document.getElementById('toggleDrawDeadZoneBtn');
+    const undoDeadZoneBtn = document.getElementById('undoDeadZoneBtn');
+    const cancelDeadZoneBtn = document.getElementById('cancelDeadZoneBtn');
+    const saveDeadZoneForm = document.getElementById('saveDeadZoneForm');
+    const deadZoneVerticesInput = document.getElementById('deadZoneVerticesInput');
+    const deadZonePreviewText = document.getElementById('deadZonePreviewText');
+    const deadTagsList = document.getElementById('deadTagsList');
+    let drawDeadZoneActive = false;
+    let draftDeadVertices = [];
+
+    function syncDeadZoneUi() {
+      toggleDrawDeadZoneBtn.textContent = drawDeadZoneActive
+        ? 'Drawing zone... (click vertices on map)'
+        : 'Draw dead-tree zone on map';
+      undoDeadZoneBtn.style.display = drawDeadZoneActive ? 'inline-block' : 'none';
+      undoDeadZoneBtn.disabled = draftDeadVertices.length === 0;
+      cancelDeadZoneBtn.style.display = drawDeadZoneActive ? 'inline-block' : 'none';
+      saveDeadZoneForm.style.display = drawDeadZoneActive ? 'block' : 'none';
+      deadZoneVerticesInput.value = JSON.stringify(draftDeadVertices);
+      deadZonePreviewText.textContent = draftDeadVertices.length < 3
+        ? 'Clicked ' + draftDeadVertices.length + ' vertices (need >= 3 to save polygon).'
+        : 'Polygon ready with ' + draftDeadVertices.length + ' vertices (ENU metres; converted to WGS84 server-side).';
+      renderOverlays();
+    }
+
+    function renderDeadTagsList() {
+      deadTagsList.innerHTML = '';
+      for (const bz of MAP_DATA.bareZones || []) {
+        const row = document.createElement('div');
+        row.className = 'dead-tag-row';
+        const txt = document.createElement('span');
+        txt.textContent =
+          bz.label + ' (' + bz.ringEnu.length + ' vertices, center ΔE=' +
+          (bz.centroidEastM >= 0 ? '+' : '') + bz.centroidEastM.toFixed(1) + ' m, ΔN=' +
+          (bz.centroidNorthM >= 0 ? '+' : '') + bz.centroidNorthM.toFixed(1) + ' m)';
+        const delForm = document.createElement('form');
+        delForm.method = 'POST';
+        delForm.action = '/bare-all-year/delete';
+        delForm.innerHTML = '<input type="hidden" name="kind" value="zone" /><input type="hidden" name="id" value="' + bz.id.replaceAll('"', '&quot;') + '" /><button type="submit">Delete</button>';
+        row.appendChild(txt);
+        row.appendChild(delForm);
+        deadTagsList.appendChild(row);
+      }
+      for (const bs of MAP_DATA.bareSectors || []) {
+        const row = document.createElement('div');
+        row.className = 'dead-tag-row';
+        const txt = document.createElement('span');
+        txt.textContent = bs.spotId + ' sector ' + bs.startAzDeg + '°–' + bs.endAzDeg + '° (' + bs.label + ')';
+        const delForm = document.createElement('form');
+        delForm.method = 'POST';
+        delForm.action = '/bare-all-year/delete';
+        delForm.innerHTML = '<input type="hidden" name="kind" value="sector" /><input type="hidden" name="index" value="' + bs.index + '" /><button type="submit">Delete</button>';
+        row.appendChild(txt);
+        row.appendChild(delForm);
+        deadTagsList.appendChild(row);
+      }
+      if ((MAP_DATA.bareZones || []).length === 0 && (MAP_DATA.bareSectors || []).length === 0) {
+        const empty = document.createElement('span');
+        empty.style.color = '#4b5563';
+        empty.textContent = 'No bare-all-year dead-tree tags saved yet.';
+        deadTagsList.appendChild(empty);
+      }
+    }
+
+    toggleDrawDeadZoneBtn.addEventListener('click', () => {
+      drawDeadZoneActive = !drawDeadZoneActive;
+      if (!drawDeadZoneActive) draftDeadVertices = [];
+      syncDeadZoneUi();
+    });
+    undoDeadZoneBtn.addEventListener('click', () => {
+      draftDeadVertices.pop();
+      syncDeadZoneUi();
+    });
+    cancelDeadZoneBtn.addEventListener('click', () => {
+      drawDeadZoneActive = false;
+      draftDeadVertices = [];
+      syncDeadZoneUi();
+    });
+    saveDeadZoneForm.addEventListener('submit', (ev) => {
+      if (draftDeadVertices.length < 3) {
+        ev.preventDefault();
+        deadZonePreviewText.textContent = 'Click at least 3 vertices on the 40×40 m map before saving.';
+        return;
+      }
+      deadZoneVerticesInput.value = JSON.stringify(draftDeadVertices);
+    });
+
     svg.addEventListener('click', (ev) => {
-      const assignB = offsetModeSel.value === 'trilateration' && pickTargetBRadio.checked;
-      const targetMode = assignB ? anchorBModeSel.value : anchorModeSel.value;
-      if (targetMode !== 'map') return;
       const rect = svg.getBoundingClientRect();
       const svgX = ((ev.clientX - rect.left) / rect.width) * 460;
       const svgY = ((ev.clientY - rect.top) / rect.height) * 460;
-      const eM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromX(svgX) * 2) / 2).toFixed(2))));
-      const nM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromY(svgY) * 2) / 2).toFixed(2))));
+      const eM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromX(svgX) * 4) / 4).toFixed(2))));
+      const nM = Math.max(-MAP_DATA.halfSpanM, Math.min(MAP_DATA.halfSpanM, Number((Math.round(fromY(svgY) * 4) / 4).toFixed(2))));
+      if (drawDeadZoneActive) {
+        draftDeadVertices.push({ eastM: eM, northM: nM });
+        syncDeadZoneUi();
+        return;
+      }
+      const assignB = offsetModeSel.value === 'trilateration' && pickTargetBRadio.checked;
+      const targetMode = assignB ? anchorBModeSel.value : anchorModeSel.value;
+      if (targetMode !== 'map') return;
+      const eSnap = Number((Math.round(eM * 2) / 2).toFixed(2));
+      const nSnap = Number((Math.round(nM * 2) / 2).toFixed(2));
       if (assignB) {
-        anchorBRelEastInput.value = String(eM);
-        anchorBRelNorthInput.value = String(nM);
+        anchorBRelEastInput.value = String(eSnap);
+        anchorBRelNorthInput.value = String(nSnap);
       } else {
-        anchorRelEastInput.value = String(eM);
-        anchorRelNorthInput.value = String(nM);
+        anchorRelEastInput.value = String(eSnap);
+        anchorRelNorthInput.value = String(nSnap);
       }
       syncOffsetUiState();
     });
@@ -1366,6 +1660,7 @@ function renderLocalHtmlPage(
     }
 
     syncOffsetUiState();
+    renderDeadTagsList();
   })();
   </script>
 </body>
@@ -1527,10 +1822,18 @@ async function runServe(): Promise<void> {
       state.loadedSpots,
       state.clips,
       state.buildings,
+      state.bareAllYear,
       mapCenterLat,
       mapCenterLon,
     );
     return renderLocalHtmlPage(spotOptions, comps, mapPayload, message);
+  };
+
+  const clearCachedMaskFiles = (spotIds: readonly string[]) => {
+    for (const id of spotIds) {
+      const cachedMaskPath = path.join(REPORTS_DIR, `${id}.mask.json`);
+      if (fs.existsSync(cachedMaskPath)) fs.unlinkSync(cachedMaskPath);
+    }
   };
 
   const server = http.createServer((req, res) => {
@@ -1547,16 +1850,138 @@ async function runServe(): Promise<void> {
       return;
     }
 
-    if (
-      req.method === 'POST' &&
-      (req.url === '/log' || req.url === '/spots' || req.url === '/spots/place-offset')
-    ) {
+    const postRoutes = new Set([
+      '/log',
+      '/spots',
+      '/spots/place-offset',
+      '/bare-all-year/zone',
+      '/bare-all-year/sector',
+      '/bare-all-year/delete',
+    ]);
+    if (req.method === 'POST' && req.url && postRoutes.has(req.url)) {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
+        const isJsonReq = Boolean(req.headers['content-type']?.includes('application/json'));
         (async () => {
-          const params = new URLSearchParams(body);
+          const jsonPayload = isJsonReq
+            ? (JSON.parse(body || '{}') as Record<string, unknown>)
+            : null;
+          const params = new URLSearchParams(isJsonReq ? '' : body);
+          const replySuccess = async (message: string) => {
+            if (isJsonReq) {
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  zonesCount: state.bareAllYear.zones.length,
+                  sectorsCount: state.bareAllYear.sectors.length,
+                  message,
+                }),
+              );
+              return;
+            }
+            const html = await getPageHtml(message);
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(html);
+          };
+
+          if (req.url === '/bare-all-year/zone') {
+            const labelRaw =
+              typeof jsonPayload?.label === 'string'
+                ? jsonPayload.label
+                : (params.get('label') ?? '');
+            const label = labelRaw.trim() || undefined;
+            const rawVertices = jsonPayload
+              ? jsonPayload.vertices
+              : JSON.parse(params.get('vertices') ?? '[]');
+            if (!Array.isArray(rawVertices) || rawVertices.length < 3) {
+              throw new Error('Provide at least 3 ENU { eastM, northM } vertices for a zone.');
+            }
+            const ring = rawVertices.map((v: unknown) => {
+              const obj = v as { eastM?: unknown; northM?: unknown };
+              const eastM = Number(obj?.eastM);
+              const northM = Number(obj?.northM);
+              if (!Number.isFinite(eastM) || !Number.isFinite(northM)) {
+                throw new Error('Every zone vertex requires finite eastM and northM values.');
+              }
+              const ll = geodata.enuToLatLon(eastM, northM, mapCenterLat, mapCenterLon);
+              return { lat: ll.latDeg, lon: ll.lonDeg };
+            });
+
+            const existingBare = readBareAllYearZones();
+            const zoneId = `bare-zone-${Date.now()}`;
+            existingBare.zones.push({
+              id: zoneId,
+              ...(label ? { label } : {}),
+              ring,
+            });
+            saveBareAllYearZones(existingBare);
+            clearCachedMaskFiles(state.loadedSpots.map((s) => s.id));
+            state = await loadSpotsAndMasks(true);
+            await replySuccess(
+              `Saved bare-all-year dead-tree zone "${label ?? zoneId}" (${ring.length} vertices) and recomputed masks.`,
+            );
+            return;
+          }
+
+          if (req.url === '/bare-all-year/sector') {
+            const spotId = String(jsonPayload?.spotId ?? params.get('spotId') ?? '').trim();
+            if (!state.loadedSpots.some((s) => s.id === spotId)) {
+              throw new Error(`Unknown spotId "${spotId}" for bare-all-year sector.`);
+            }
+            const startAzDeg = Number(jsonPayload?.startAzDeg ?? params.get('startAzDeg'));
+            const endAzDeg = Number(jsonPayload?.endAzDeg ?? params.get('endAzDeg'));
+            if (!Number.isFinite(startAzDeg) || !Number.isFinite(endAzDeg)) {
+              throw new Error('Sector startAzDeg and endAzDeg must be finite degrees.');
+            }
+            const labelRaw = String(jsonPayload?.label ?? params.get('label') ?? '').trim();
+            const existingBare = readBareAllYearZones();
+            existingBare.sectors.push({
+              spotId,
+              startAzDeg: ((startAzDeg % 360) + 360) % 360,
+              endAzDeg: endAzDeg === 360 ? 360 : ((endAzDeg % 360) + 360) % 360,
+              ...(labelRaw ? { label: labelRaw } : {}),
+            });
+            saveBareAllYearZones(existingBare);
+            clearCachedMaskFiles(state.loadedSpots.map((s) => s.id));
+            state = await loadSpotsAndMasks(true);
+            await replySuccess(
+              `Added bare-all-year sector ${startAzDeg}°–${endAzDeg}° for "${spotId}" and recomputed masks.`,
+            );
+            return;
+          }
+
+          if (req.url === '/bare-all-year/delete') {
+            const kind = String(jsonPayload?.kind ?? params.get('kind') ?? '').trim();
+            const existingBare = readBareAllYearZones();
+            let detail = '';
+            if (kind === 'zone') {
+              const id = String(jsonPayload?.id ?? params.get('id') ?? '').trim();
+              const before = existingBare.zones.length;
+              existingBare.zones = existingBare.zones.filter((z) => z.id !== id);
+              if (existingBare.zones.length === before) {
+                throw new Error(`Dead-tree zone "${id}" not found.`);
+              }
+              detail = `Deleted dead-tree zone "${id}"`;
+            } else if (kind === 'sector') {
+              const idx = Number(jsonPayload?.index ?? params.get('index'));
+              if (!Number.isInteger(idx) || idx < 0 || idx >= existingBare.sectors.length) {
+                throw new Error(`Invalid dead-tree sector index "${String(idx)}".`);
+              }
+              const removed = existingBare.sectors.splice(idx, 1)[0]!;
+              detail = `Deleted bare-all-year sector ${removed.spotId} (${removed.startAzDeg}°–${removed.endAzDeg}°)`;
+            } else {
+              throw new Error(`Invalid delete kind "${kind}"; expected "zone" or "sector".`);
+            }
+            saveBareAllYearZones(existingBare);
+            clearCachedMaskFiles(state.loadedSpots.map((s) => s.id));
+            state = await loadSpotsAndMasks(true);
+            await replySuccess(`${detail} and recomputed masks.`);
+            return;
+          }
+
           if (req.url === '/spots/place-offset') {
             const targetSpotId = (params.get('targetSpotId') ?? '').trim();
             const newSpotId = (params.get('newSpotId') ?? '').trim();
@@ -1591,6 +2016,7 @@ async function runServe(): Promise<void> {
                   state.loadedSpots,
                   state.clips,
                   state.buildings,
+                  state.bareAllYear,
                   mapCenterLat,
                   mapCenterLon,
                 );

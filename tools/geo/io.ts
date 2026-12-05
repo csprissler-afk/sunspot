@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Spot } from '../../contracts/types.ts';
 import type {
+  BareAllYearZonesCollection,
   BuildingFootprintCollection,
   GroundTruthEntry,
   SurfaceGrid,
@@ -20,6 +21,7 @@ export const REPORTS_DIR = path.join(GEODATA_DIR, 'reports');
 export const BUILDINGS_PATH = path.join(CLIPS_DIR, 'buildings.json');
 export const TEST_SPOTS_PATH = path.join(DATA_DIR, 'test-spots.json');
 export const GROUND_TRUTH_PATH = path.join(DATA_DIR, 'ground-truth.json');
+export const BARE_ALL_YEAR_ZONES_PATH = path.join(DATA_DIR, 'bare-all-year-zones.json');
 
 export type SpotPlacementMetadata = {
   anchorLabel?: string;
@@ -329,4 +331,33 @@ export function readBuildingFootprints(
 ): BuildingFootprintCollection | null {
   if (!fs.existsSync(filePath)) return null;
   return JSON.parse(fs.readFileSync(filePath, 'utf8')) as BuildingFootprintCollection;
+}
+
+export function readBareAllYearZones(
+  filePath = BARE_ALL_YEAR_ZONES_PATH,
+): BareAllYearZonesCollection {
+  if (!fs.existsSync(filePath)) {
+    return { zones: [], sectors: [] };
+  }
+  const parsed = JSON.parse(
+    fs.readFileSync(filePath, 'utf8'),
+  ) as Partial<BareAllYearZonesCollection>;
+  return {
+    zones: Array.isArray(parsed.zones) ? parsed.zones : [],
+    sectors: Array.isArray(parsed.sectors) ? parsed.sectors : [],
+    ...(parsed.updatedAtUtc ? { updatedAtUtc: parsed.updatedAtUtc } : {}),
+  };
+}
+
+export function saveBareAllYearZones(
+  collection: BareAllYearZonesCollection,
+  filePath = BARE_ALL_YEAR_ZONES_PATH,
+): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const payload: BareAllYearZonesCollection = {
+    zones: [...collection.zones],
+    sectors: [...collection.sectors],
+    updatedAtUtc: new Date().toISOString(),
+  };
+  fs.writeFileSync(filePath, JSON.stringify(payload, null, 2));
 }

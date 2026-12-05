@@ -5,10 +5,12 @@ import {
   buildSunPathSeries,
   renderCanopyHistogramSvg,
   renderCanopyMapSvg,
+  renderCanopyOverviewSvg,
   renderHorizonMaskSvg,
 } from './plots.ts';
 import type {
   AzimuthHorizonBin,
+  BareAllYearZone,
   BuildingFootprint,
   CanopyHeightSummary,
   SurfaceGrid,
@@ -99,6 +101,19 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
     expect(svg).toContain('Combined DSM (100 m 1m + 2 km 2m, dashed)');
     expect(svg).not.toContain('44.0084');
     expect(svg).not.toContain('-77.1406');
+
+    // Highlight 'bare_all_year' (standing dead trees) spans distinctly on horizon plot
+    const deadBins = bins.map((b) =>
+      b.azDeg >= 150 && b.azDeg <= 210
+        ? { ...b, occluder: 'bare_all_year' as const }
+        : b,
+    );
+    const deadHorizonSvg = renderHorizonMaskSvg('Middle strip', deadBins, { sunPaths });
+    expect(deadHorizonSvg).toContain('bare all year');
+    expect(deadHorizonSvg).toContain('Bare all year (dead trees)');
+    expect(deadHorizonSvg).toContain('#E69F00');
+    expect(deadHorizonSvg).not.toContain('44.0084');
+    expect(deadHorizonSvg).not.toContain('-77.1406');
   });
 
   it('renders 40x40 m canopy-height map SVG with 5 m GPS rings, snap indicators, and zero leaked coordinates', () => {
@@ -170,15 +185,34 @@ describe('plots (Okabe-Ito & greyscale-accessible SVGs)', () => {
       source: 'synthetic',
       rings: [bldgRing],
     };
-    const svgWithBldgs = renderCanopyMapSvg(dsm, dtm, spots, {
+    const deadZoneCorners: Array<[number, number]> = [
+      [-14, -14],
+      [-6, -14],
+      [-6, -6],
+      [-14, -6],
+      [-14, -14],
+    ];
+    const deadZone: BareAllYearZone = {
+      id: 'dead-ash-sw',
+      label: 'SW Dead Ash',
+      ring: deadZoneCorners.map(([e, n]) => {
+        const p = enuToLatLon(e, n, anchorLat, anchorLon);
+        return { lat: p.latDeg, lon: p.lonDeg };
+      }),
+    };
+    const svgWithBldgsAndDead = renderCanopyOverviewSvg(dsm, dtm, spots, {
       buildingFootprints: [bldg],
       buildingBufferM: 1.0,
+      bareAllYearZones: [deadZone],
     });
-    expect(svgWithBldgs.startsWith('<svg')).toBe(true);
-    expect(svgWithBldgs.endsWith('</svg>')).toBe(true);
-    expect(svgWithBldgs).toContain('clip-path="url(#canopyMapClip)"');
-    expect(svgWithBldgs).toContain('Building (+1 m buf)');
-    expect(svgWithBldgs).not.toContain('44.05');
-    expect(svgWithBldgs).not.toContain('-77.08');
+    expect(svgWithBldgsAndDead.startsWith('<svg')).toBe(true);
+    expect(svgWithBldgsAndDead.endsWith('</svg>')).toBe(true);
+    expect(svgWithBldgsAndDead).toContain('clip-path="url(#canopyMapClip)"');
+    expect(svgWithBldgsAndDead).toContain('Building (+1 m buf)');
+    expect(svgWithBldgsAndDead).toContain('SW Dead Ash');
+    expect(svgWithBldgsAndDead).toContain('Dead trees (bare all year)');
+    expect(svgWithBldgsAndDead).toContain('stroke="#E69F00"');
+    expect(svgWithBldgsAndDead).not.toContain('44.05');
+    expect(svgWithBldgsAndDead).not.toContain('-77.08');
   });
 });

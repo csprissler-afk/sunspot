@@ -14,6 +14,7 @@ import {
 } from './crs.ts';
 import type {
   AzimuthHorizonBin,
+  BareAllYearSectorTag,
   BuildingFootprint,
   CanopyHeightSummary,
   DominantHorizonZone,
@@ -1176,6 +1177,31 @@ function resolveWinningHitCell(
   return sawValidGround ? { kind: 'terrain' } : { kind: 'unknown' };
 }
 
+function normalizeAzDeg360(az: number): number {
+  const m = az % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+function isAzimuthInBareSector(
+  azDeg: number,
+  sectors: readonly BareAllYearSectorTag[],
+): boolean {
+  if (sectors.length === 0) return false;
+  const az = normalizeAzDeg360(azDeg);
+  for (const s of sectors) {
+    if (!Number.isFinite(s.startAzDeg) || !Number.isFinite(s.endAzDeg)) continue;
+    if (Math.abs(s.endAzDeg - s.startAzDeg) >= 360) return true;
+    const start = normalizeAzDeg360(s.startAzDeg);
+    const end = normalizeAzDeg360(s.endAzDeg);
+    if (start <= end) {
+      if (az >= start && az <= end) return true;
+    } else if (az >= start || az <= end) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function classifyElevatedHitWithFootprints(
   dsm: SurfaceGrid,
   dtm: SurfaceGrid,
@@ -1191,6 +1217,8 @@ function classifyElevatedHitWithFootprints(
   vegetationMinResidualM: number,
   indexedFootprints: readonly IndexedFootprintEnu[],
   buildingBufferM: number,
+  indexedBareZones: readonly IndexedFootprintEnu[],
+  isBareSector: boolean,
 ): OccluderClassification {
   const resolved = resolveWinningHitCell(
     dsm,
@@ -1241,8 +1269,21 @@ function classifyElevatedHitWithFootprints(
     vegetationMinResidualM,
   );
 
+  // Hard invariant: buffered building footprints stay strictly `'structure'` even if dead-tree tags overlap.
+  let occluder: OccluderKind;
+  if (insideFootprint) {
+    occluder = 'structure';
+  } else if (
+    isBareSector ||
+    pointInBufferedFootprintsEnu(hitEastOff, hitNorthOff, indexedBareZones, 0)
+  ) {
+    occluder = 'bare_all_year';
+  } else {
+    occluder = 'vegetation';
+  }
+
   return {
-    occluder: insideFootprint ? 'structure' : 'vegetation',
+    occluder,
     diagnosticRoughnessOccluder: diag.occluder,
     dsmRoughnessM: diag.dsmRoughnessM,
   };
@@ -1501,6 +1542,19 @@ export function analyzeSurface(
     options.buildingFootprintsSource ??
     (buildingFootprints.length > 0 ? buildingFootprints[0]!.source : 'none');
   const indexedFootprints = indexFootprintsEnu(buildingFootprints, spot.lat, spot.lon);
+  const bareAllYearZones = options.bareAllYearZones ?? [];
+  const indexedBareZones = indexFootprintsEnu(
+    bareAllYearZones.map((z) => ({
+      id: z.id,
+      source: 'synthetic' as const,
+      rings: [z.ring],
+    })),
+    spot.lat,
+    spot.lon,
+  );
+  const spotBareSectors = (options.bareAllYearSectors ?? []).filter(
+    (s) => s.spotId === spot.id,
+  );
 
   const assumptions: SurfacePriorAssumptions = {
     assumedLeafOnCrownExtraM: Math.max(0, options.assumptions?.assumedLeafOnCrownExtraM ?? 0),
@@ -1915,6 +1969,8 @@ export function analyzeSurface(
         vegetationMinResidualM,
         indexedFootprints,
         buildingBufferM,
+        indexedBareZones,
+        isAzimuthInBareSector(az, spotBareSectors),
       );
     } else {
       classification = classifyElevatedHitWithFootprints(
@@ -1932,6 +1988,8 @@ export function analyzeSurface(
         vegetationMinResidualM,
         indexedFootprints,
         buildingBufferM,
+        indexedBareZones,
+        isAzimuthInBareSector(az, spotBareSectors),
       );
     }
 
@@ -2095,6 +2153,8 @@ export function analyzeSurface(
       buildingBufferM,
       buildingFootprintsSource,
       buildingFootprintCount: buildingFootprints.length,
+      bareAllYearZoneCount: bareAllYearZones.length,
+      bareAllYearSectorCount: spotBareSectors.length,
     },
   };
 }
